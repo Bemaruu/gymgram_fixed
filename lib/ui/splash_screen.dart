@@ -35,13 +35,11 @@ class SplashScreen extends StatelessWidget {
                   shape: BoxShape.circle,
                   boxShadow: AppShadows.glow(AppColors.sky400),
                 ),
-                child: ClipOval(
-                  child: Image.asset(
-                    'assets/images/logo.png',
-                    width: 120,
-                    height: 120,
-                    fit: BoxFit.cover,
-                  ),
+                child: Image.asset(
+                  'assets/images/logo.png',
+                  width: 120,
+                  height: 120,
+                  fit: BoxFit.contain,
                 ),
               )
                   .animate(onPlay: (c) => c.repeat(reverse: true))
