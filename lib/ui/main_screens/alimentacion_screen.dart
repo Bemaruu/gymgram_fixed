@@ -1,15 +1,16 @@
-import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' show pi, sin;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:image_picker/image_picker.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/app_colors.dart';
 import '../../core/country_utils.dart';
+import '../../models/ai_plan_response.dart';
 import '../../models/food_log.dart';
+import '../../models/nutrition_week_menu.dart';
 import '../../services/analytics_service.dart';
 import '../../services/food_scan_service.dart';
 import '../../services/food_service.dart';
@@ -19,12 +20,14 @@ import '../../services/single_flight.dart';
 import '../../services/subscription_service.dart';
 import '../../services/supabase_service.dart';
 import '../../services/water_service.dart';
-import '../../widgets/ai_plan_loading.dart';
 import '../../widgets/food_icon.dart';
-import '../../widgets/skeletons/meal_skeleton.dart';
+import '../shared/daily_dashboard.dart';
 import '../shared/first_use_disclaimer_modal.dart';
 import 'food_scan_animation_screen.dart';
 import 'food_search_screen.dart';
+import 'nutrition_food_tile.dart';
+
+typedef _PlanUnit = ({int item, int component});
 
 class AlimentacionScreen extends StatefulWidget {
   final int resetToken;
@@ -35,33 +38,37 @@ class AlimentacionScreen extends StatefulWidget {
 }
 
 class _AlimentacionScreenState extends State<AlimentacionScreen> {
-  bool _isLoading = true;
+  bool _loadingProfile = true;
+  bool _loadingPlan = false;
   bool _isPaid = false; // Plus/Premium: habilita el escáner de comida.
   int _selectedDayIndex = DateTime.now().weekday - 1;
   int _waterCount = 0;
 
   Map<String, dynamic>? _plan;
   List<Map<String, dynamic>> _items = [];
-  // Plan semanal cacheado en memoria. Cada elemento = { day, meals: [...] }.
-  // Se carga 1 vez por week_index desde nutrition_plans (DB) o edge fallback.
-  List<Map<String, dynamic>>? _weekDays;
+  NutritionWeekMenu? _weekMenu;
+  String? _planRevision;
+  bool _swapsLoaded = false;
+  bool _savingSwap = false;
   int? _weekPlanIndex;
-  // Carga de plan semanal EN VUELO: dedup por week_index para que múltiples
-  // disparos concurrentes (abrir pantalla + tocar varios días mientras la edge
-  // tarda ~30-47s) NO disparen una invocación a la IA por cada uno. Sin esto se
-  // veían ráfagas de 10-15 llamadas a generate-nutrition-plan en segundos.
-  final SingleFlight<int> _weekPlanFlight = SingleFlight<int>();
-  // Unidad checkeable = "itemIndex:compIndex" (compIndex -1 = item completo/receta).
-  final Set<String> _checkedKeys = {};
+  String? _weekPlanError;
+  bool _canRetryWeekPlan = true;
+  int _weekEpoch = 0;
+  final SingleFlight<(int, int)> _weekPlanFlight = SingleFlight<(int, int)>();
   // Mapea la unidad del plan al id de su food_log registrado.
-  Map<String, String> _registeredLogIds = {};
-  String _togglingKey = '';
-  // Variación por comida (slotIndex → nº de cambios), persistida por día.
-  Map<int, int> _slotVariations = {};
+  Map<_PlanUnit, String> _registeredLogIds = {};
+  final Map<(DateTime, _PlanUnit), String?> _pendingPlanAdds = {};
+  final Set<String> _pendingLogDeletes = {};
 
   List<FoodLog> _dailyLogs = [];
-  Map<String, double> _dailyTotals = {};
   bool _logsLoading = false;
+  int _logRequest = 0;
+  int _logRevision = 0;
+  int _planRequest = 0;
+  int _profileRequest = 0;
+
+  DateTime get _selectedDate =>
+      DateUtils.dateOnly(_dateForDayIndex(_selectedDayIndex));
 
   String _goal = 'MAINTAIN';
   String _gender = 'MALE';
@@ -85,7 +92,6 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
   // (NIH DRI: la B12 no se obtiene de fuentes 100% vegetales).
   bool _isVegan = false;
 
-  static const _days = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
   static const _mealOrder = ['breakfast', 'lunch', 'dinner', 'snack'];
   static const _mealLabel = {
     'breakfast': 'Desayuno',
@@ -121,18 +127,22 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
   void didUpdateWidget(AlimentacionScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.resetToken != widget.resetToken) {
-      // TODO: si el onboarding cambio (peso/objetivo/restricciones), invalidar
-      // el plan semanal cacheado en DB:
-      //   await Supabase.instance.client
-      //     .from('nutrition_plans').delete().eq('user_id', _userId);
-      // y forzar regeneracion. Por ahora solo limpia cache en memoria.
-      _weekDays = null;
-      _weekPlanIndex = null;
-      final today = DateTime.now().weekday - 1;
-      if (_selectedDayIndex != today) {
-        setState(() => _selectedDayIndex = today);
-      }
-      _refreshSelectedDay();
+      setState(() {
+        _selectedDayIndex = DateTime.now().weekday - 1;
+        _dailyLogs = [];
+        _items = [];
+        _registeredLogIds.clear();
+        _logRequest++;
+        _planRequest++;
+        _weekEpoch++;
+        _weekMenu = null;
+        _planRevision = null;
+        _weekPlanIndex = null;
+        _weekPlanError = null;
+        _loadingProfile = true;
+        _loadingPlan = false;
+      });
+      _load();
     }
   }
 
@@ -143,22 +153,29 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
   }
 
   Future<void> _load() async {
+    final request = ++_profileRequest;
+    unawaited(_loadDailyLogs(_selectedDate));
     try {
-      final profile = await SupabaseService.instance.getRawMyProfile();
-      final onboarding = await SupabaseService.instance.getOnboardingData();
-      final water = await WaterService.instance.getGlassesToday();
+      final (profile, onboarding, water) = await (
+        SupabaseService.instance.getRawMyProfile(),
+        SupabaseService.instance.getOnboardingData(),
+        WaterService.instance.getGlassesToday(),
+      ).wait;
 
-      final goal = (profile?['fitness_goal'] as String? ?? 'MAINTAIN').toUpperCase();
+      final goal =
+          (profile?['fitness_goal'] as String? ?? 'MAINTAIN').toUpperCase();
       final gender = (profile?['gender'] as String? ?? 'MALE').toUpperCase();
       final weight = (profile?['weight'] as num?)?.toDouble() ?? 70.0;
       final age = (profile?['age'] as num?)?.toInt() ?? 30;
       final height = (profile?['height'] as num?)?.toDouble() ?? 170.0;
-      final targetWeight = (profile?['target_weight'] as num?)?.toDouble() ?? weight;
+      final targetWeight =
+          (profile?['target_weight'] as num?)?.toDouble() ?? weight;
 
       // Plazo del objetivo: si goal_target_date ya pasó (fecha LOCAL), el plan
       // entra en mantenimiento automáticamente hasta que el usuario fije uno
       // nuevo desde "Cambiar objetivo".
-      final timeframeMonths = (profile?['goal_timeframe_months'] as num?)?.toInt();
+      final timeframeMonths =
+          (profile?['goal_timeframe_months'] as num?)?.toInt();
       final targetDateStr = profile?['goal_target_date'] as String?;
       bool goalExpired = false;
       if (targetDateStr != null) {
@@ -171,20 +188,22 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
         }
       }
 
-      final rawDays = (onboarding?['available_days'] as List?)?.cast<String>() ?? [];
-      final trainingDaysPerWeek = rawDays.isEmpty ? 3 : rawDays.length.clamp(1, 7);
+      final rawDays =
+          (onboarding?['available_days'] as List?)?.cast<String>() ?? [];
+      final trainingDaysPerWeek =
+          rawDays.isEmpty ? 3 : rawDays.length.clamp(1, 7);
       final mealsPerDay =
           (onboarding?['meals_per_day'] as num?)?.toInt().clamp(2, 6) ?? 4;
 
       final dailyActivityLevel =
           (onboarding?['daily_activity_level'] as String?) ??
-              DailyActivityLevel.moderate;
+          DailyActivityLevel.moderate;
 
       final cookingTime = onboarding?['cooking_time_preference'] as String?;
-      final eatingDisorderRisk =
-          profile?['eating_disorder_risk'] == true;
+      final eatingDisorderRisk = profile?['eating_disorder_risk'] == true;
       final foodPrefs =
-          (onboarding?['food_preferences'] as List?)?.cast<String?>() ?? const [];
+          (onboarding?['food_preferences'] as List?)?.cast<String?>() ??
+          const [];
       final isVegan = foodPrefs.any((p) {
         final s = (p ?? '').toLowerCase();
         return s == 'vegan' || s == 'vegana';
@@ -196,7 +215,7 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
       );
       final userId = SupabaseService.instance.currentUserId;
 
-      if (!mounted) return;
+      if (!mounted || request != _profileRequest) return;
       setState(() {
         _goal = goal;
         _gender = gender;
@@ -215,27 +234,40 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
         _userId = userId;
         _countryCode = countryCode;
         _waterCount = water;
-        // _isLoading se mantiene true hasta que el plan esté listo
+        _loadingProfile = false;
       });
 
-      await _generatePlan();
-      if (mounted) setState(() => _isLoading = false);
-      await _loadDailyLogs(DateTime.now());
-      _reconcilePlanChecks();
       _maybeShowFirstUseDisclaimer();
+      await _generatePlan();
     } catch (e) {
       debugPrint('AlimentacionScreen load error: $e');
-      if (!mounted) return;
-      setState(() => _isLoading = false);
+      if (!mounted || request != _profileRequest) return;
+      setState(() {
+        _loadingProfile = false;
+        _loadingPlan = false;
+        _weekPlanError = 'No pudimos cargar tus datos de alimentación.';
+      });
     }
+  }
+
+  void _selectDay(int index) {
+    if (index == _selectedDayIndex) return;
+    setState(() {
+      _selectedDayIndex = index;
+      _dailyLogs = [];
+      _items = [];
+      _registeredLogIds.clear();
+    });
+    _refreshSelectedDay();
   }
 
   Future<void> _refreshSelectedDay() async {
     // No invoca edge: solo re-mapea el dia del plan semanal cacheado y
     // refresca los logs reales del dia.
-    await _generatePlan();
-    await _loadDailyLogs(_dateForDayIndex(_selectedDayIndex));
-    _reconcilePlanChecks();
+    await Future.wait([
+      _loadDailyLogs(_selectedDate),
+      if (!_loadingProfile && _plan != null) _generatePlan(),
+    ]);
   }
 
   void _maybeShowFirstUseDisclaimer() {
@@ -245,14 +277,10 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
     });
   }
 
-  /// Construye el plan diario que ve la UI. NO invoca IA: lee del plan semanal
-  /// cacheado (`_weekDays`). Si la semana actual aun no esta cargada en memoria,
-  /// llama a `_loadWeekPlan()` que consulta DB y como ultimo recurso la edge.
+  /// Construye el día visible a partir del plan semanal validado por la API.
   Future<void> _generatePlan() async {
-    final selectedDate = _dateForDayIndex(_selectedDayIndex);
-    final weekIndex = _weeksSinceEpoch(selectedDate);
-
-    _slotVariations = await _loadVariations(weekIndex);
+    final request = ++_planRequest;
+    final weekIndex = _weeksSinceEpoch(_selectedDate);
 
     // Targets nutricionales (locales, deterministas).
     final effectiveTarget = _targetWeight > 0 ? _targetWeight : _weight;
@@ -269,34 +297,6 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
       goalTimeframeMonths: _goalTimeframeMonths,
       goalExpired: _goalExpired,
     );
-
-    // Persistir los targets reales en nutrition_goals: es la ÚNICA fuente que
-    // lee la edge generate-nutrition-plan para armar el plan. Sin esto la IA
-    // usaba defaults (2000 kcal) e ignoraba el objetivo/plazo del usuario.
-    final goalsChanged = await _persistNutritionGoals(nutrition);
-    if (goalsChanged) {
-      // Los targets cambiaron (objetivo, plazo, vencimiento o peso) → el plan
-      // semanal cacheado quedó obsoleto. Lo invalidamos para regenerarlo con
-      // los nuevos números.
-      _weekDays = null;
-      _weekPlanIndex = null;
-      try {
-        await Supabase.instance.client
-            .from('nutrition_plans')
-            .delete()
-            .eq('user_id', _userId ?? '')
-            .eq('week_index', weekIndex);
-      } catch (_) {}
-    }
-
-    // Carga plan semanal solo si no esta cacheado para este weekIndex.
-    if (_weekDays == null || _weekPlanIndex != weekIndex) {
-      await _loadWeekPlan(weekIndex);
-    }
-
-    final items = _mapDayToItems(_selectedDayIndex);
-
-    if (!mounted) return;
 
     final plan = <String, dynamic>{
       'title': 'Plan ${_goalLabel(_goal)}',
@@ -317,13 +317,35 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
       'disclaimer': _disclaimerText,
       'week_index': weekIndex,
       'cooking_time': _cookingTime,
-      'items': items,
     };
 
+    final epoch = _weekEpoch;
+    final needsPlan = _weekPlanIndex != weekIndex ||
+        _weekPlanFlight.isInFlight((epoch, weekIndex));
     setState(() {
       _plan = plan;
-      _items = items;
-      _checkedKeys.clear();
+      _loadingPlan = needsPlan;
+      _items = needsPlan
+          ? []
+          : _weekMenu?.itemsForDay(_selectedDayIndex) ?? [];
+      _reconcilePlanChecks();
+    });
+    if (!needsPlan) return;
+
+    // The weekly generator reads the same targets stored for this account.
+    final goalsReady = await _persistNutritionGoals(nutrition);
+    if (!mounted || request != _planRequest) return;
+    if (goalsReady) {
+      await _weekPlanFlight.run((epoch, weekIndex), () => _loadWeekPlan(weekIndex, epoch));
+    } else {
+      _weekPlanError = 'No pudimos sincronizar tus metas nutricionales.';
+      _canRetryWeekPlan = true;
+    }
+    if (!mounted || request != _planRequest) return;
+    setState(() {
+      _loadingPlan = false;
+      _items = _weekMenu?.itemsForDay(_selectedDayIndex) ?? [];
+      _reconcilePlanChecks();
     });
   }
 
@@ -335,7 +357,7 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
     final sig = '${n.recommendedCalories}|${n.proteinGrams}|${n.carbsGrams}|'
         '${n.fatsGrams}|${n.fiberGrams}|${n.sodiumMaxMg}|${n.waterMl}|'
         '$_mealsPerDay';
-    if (sig == _savedGoalsSig) return false; // ya sincronizado en esta sesión
+    if (sig == _savedGoalsSig) return true; // ya sincronizado en esta sesión
 
     try {
       final stored = await NutritionGoalsService.instance.get();
@@ -347,7 +369,7 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
               '${stored['meals_per_day']}';
       if (storedSig == sig) {
         _savedGoalsSig = sig;
-        return false; // DB ya tiene los targets correctos
+        return true; // DB ya tiene los targets correctos
       }
 
       await NutritionGoalsService.instance.save(
@@ -361,179 +383,132 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
         mealsPerDay: _mealsPerDay,
       );
       _savedGoalsSig = sig;
-      // storedSig != null → había targets previos distintos = cambio real.
-      return storedSig != null;
+      return true;
     } catch (e) {
       debugPrint('persist nutrition_goals error: $e');
       return false;
     }
   }
 
-  /// Dedup de la carga semanal: si ya hay una carga en vuelo para la MISMA
-  /// semana, los llamadores concurrentes esperan ese mismo Future en vez de
-  /// disparar otra invocación a la edge (cada invocación = tokens + $ + IA).
-  Future<void> _loadWeekPlan(int weekIndex, {bool forceRegenerate = false}) {
-    return _weekPlanFlight.run(
-      weekIndex,
-      () => _doLoadWeekPlan(weekIndex, forceRegenerate: forceRegenerate),
-    );
-  }
+  NutritionLimits get _nutritionLimits => (
+    calories: _totalCalories,
+    protein: _targetProtein,
+    carbs: _targetCarbs,
+    fat: _targetFat,
+    fiber: _plan!['fiber_grams'] as int,
+    sodium: _plan!['sodium_max_mg'] as int,
+    maintenanceFloor: _eatingDisorderRisk,
+  );
 
-  /// Carga el plan semanal: 1) lee `nutrition_plans` (cache DB), 2) si no
-  /// existe, invoca edge `generate-nutrition-plan` con `week_index` actual.
-  /// La edge persiste en DB asi que la siguiente apertura no quema IA.
-  Future<void> _doLoadWeekPlan(int weekIndex,
-      {bool forceRegenerate = false}) async {
-    if (!forceRegenerate) {
+  Future<void> _loadWeekPlan(int weekIndex, int epoch) async {
+    _weekPlanIndex = weekIndex;
+    _weekMenu = null;
+    _planRevision = null;
+    _swapsLoaded = false;
+    _weekPlanError = null;
+    final limits = _nutritionLimits;
+    final userId = _userId;
+    final client = Supabase.instance.client;
+    const maxChecks = 13;
+    for (var check = 0; check < maxChecks; check++) {
+      if (!mounted || epoch != _weekEpoch) return;
+      Object? data;
+      int status;
       try {
-        final row = await Supabase.instance.client
-            .from('nutrition_plans')
-            .select('plan_json')
-            .eq('user_id', _userId ?? '')
-            .eq('week_index', weekIndex)
-            .maybeSingle();
-        if (row != null) {
-          final planJson = row['plan_json'];
-          final week = planJson is Map ? (planJson['week'] as List?) : null;
-          if (week != null && week.isNotEmpty) {
-            _weekDays = week
-                .whereType<Map>()
-                .map((d) => Map<String, dynamic>.from(d))
-                .toList();
-            _weekPlanIndex = weekIndex;
-            return;
-          }
-        }
-      } catch (e) {
-        debugPrint('nutrition_plans cache read error: $e');
-      }
-    }
-
-    // Fallback: invocar edge (la edge upsert-ea en DB).
-    try {
-      final res = await Supabase.instance.client.functions.invoke(
-        'generate-nutrition-plan',
-        body: <String, dynamic>{'week_index': weekIndex},
-      );
-
-      if (res.status == 429) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Llegaste al límite mensual de IA. Vuelve el próximo mes.',
-              ),
-            ),
-          );
-        }
-        _weekDays = [];
-        _weekPlanIndex = weekIndex;
-        return;
-      }
-      if (res.status >= 400) {
-        // La edge a veces timeoutea (502) pero alcanza a persistir el plan
-        // antes de que el gateway corte. Re-leemos DB antes de rendirnos.
-        if (await _loadCachedPlan(weekIndex)) return;
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('No pudimos generar tu plan, intenta más tarde.'),
-            ),
-          );
-        }
-        _weekDays = [];
-        _weekPlanIndex = weekIndex;
-        return;
-      }
-
-      final data = res.data;
-      if (data is Map) {
-        final plan = data['plan'];
-        final week = plan is Map ? (plan['week'] as List?) : null;
-        if (week != null) {
-          _weekDays = week
-              .whereType<Map>()
-              .map((d) => Map<String, dynamic>.from(d))
-              .toList();
-          _weekPlanIndex = weekIndex;
-          return;
-        }
-      }
-      _weekDays = [];
-      _weekPlanIndex = weekIndex;
-    } catch (e) {
-      debugPrint('generate-nutrition-plan edge error: $e');
-      // Mismo caso que el 502: el plan puede haberse persistido aunque la
-      // invocación del cliente haya fallado/timeoutado.
-      if (await _loadCachedPlan(weekIndex)) return;
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('No pudimos generar tu plan, intenta más tarde.'),
-          ),
+        final result = await client.functions.invoke(
+          'generate-nutrition-plan',
+          body: {'week_index': weekIndex},
         );
+        data = result.data;
+        status = result.status;
+      } on FunctionException catch (error) {
+        data = error.details;
+        status = error.status;
+      } catch (_) {
+        status = 0;
       }
-      _weekDays = [];
-      _weekPlanIndex = weekIndex;
+      if (!mounted || epoch != _weekEpoch) return;
+      final code = data is Map ? data['code'] : null;
+      if (code == 'nutrition_plan_in_progress' && check + 1 < maxChecks) {
+        await Future<void>.delayed(const Duration(seconds: 5));
+        continue;
+      }
+      final week = readNutritionWeek(status, data);
+      if (week == null) {
+        _setWeekPlanError(status, data);
+        return;
+      }
+
+      final menu = NutritionWeekMenu(week);
+      final revision = data is Map ? data['plan_revision'] as String? : null;
+      var swapsLoaded = false;
+      if (revision != null && userId != null) {
+        try {
+          final rows = await client
+              .from('nutrition_plan_swaps')
+              .select('day_index, item_index, source_day_index, source_item_index')
+              .eq('user_id', userId)
+              .eq('week_index', weekIndex)
+              .eq('plan_revision', revision)
+              .order('updated_at')
+              .order('day_index')
+              .order('item_index');
+          menu.restore(rows.map((row) => (
+            day: row['day_index'] as int,
+            item: row['item_index'] as int,
+            sourceDay: row['source_day_index'] as int,
+            sourceItem: row['source_item_index'] as int,
+          )), limits);
+          swapsLoaded = true;
+        } catch (_) {
+          debugPrint('Could not load saved nutrition swaps');
+        }
+      }
+      if (!mounted || epoch != _weekEpoch) return;
+      _weekMenu = menu;
+      _planRevision = revision;
+      _swapsLoaded = swapsLoaded;
+      return;
     }
   }
 
-  /// Re-lee `nutrition_plans` y, si encuentra un plan válido para [weekIndex],
-  /// hidrata `_weekDays`/`_weekPlanIndex` y devuelve true. Caso contrario, false.
-  Future<bool> _loadCachedPlan(int weekIndex) async {
-    try {
-      final row = await Supabase.instance.client
-          .from('nutrition_plans')
-          .select('plan_json')
-          .eq('user_id', _userId ?? '')
-          .eq('week_index', weekIndex)
-          .maybeSingle();
-      if (row == null) return false;
-      final planJson = row['plan_json'];
-      final week = planJson is Map ? (planJson['week'] as List?) : null;
-      if (week == null || week.isEmpty) return false;
-      _weekDays = week
-          .whereType<Map>()
-          .map((d) => Map<String, dynamic>.from(d))
-          .toList();
-      _weekPlanIndex = weekIndex;
-      return true;
-    } catch (e) {
-      debugPrint('nutrition_plans recheck error: $e');
-      return false;
-    }
+  void _setWeekPlanError(int status, Object? data) {
+    final code = data is Map ? data['code'] : null;
+    _canRetryWeekPlan = code != 'nutrition_review_required' && status != 429;
+    _weekPlanError = switch (code) {
+      'nutrition_review_required' =>
+        'No podemos generar un plan automático con tus restricciones actuales. Puedes seguir registrando tus comidas.',
+      'nutrition_plan_invalid' =>
+        'No encontramos un plan que cumpliera tus metas para toda la semana.',
+      'nutrition_context_changed' =>
+        'Tus datos cambiaron mientras se preparaba el plan. Reintenta.',
+      'nutrition_plan_in_progress' =>
+        'Tu plan sigue en preparación. Vuelve a comprobar en unos segundos.',
+      _ when status == 429 => 'Alcanzaste el límite de generación de IA.',
+      _ when status == 502 =>
+        'El servicio de IA no pudo completar este intento. Reintenta en unos segundos.',
+      _ when status == 503 =>
+        'No pudimos acceder al plan semanal. Reintenta en unos segundos.',
+      _ => 'No pudimos preparar tu plan semanal. Intenta más tarde.',
+    };
   }
 
-  /// Convierte el dia indicado del plan semanal a la lista plana de items
-  /// que consume la UI (formato historico: meal_type/name/calories/macros/porcion_g).
-  List<Map<String, dynamic>> _mapDayToItems(int dayIndex) {
-    final days = _weekDays;
-    if (days == null || days.isEmpty) return const [];
-    // Plan tiene "day": 1..7. Mapeamos dayIndex (0..6) con el orden de la lista.
-    if (dayIndex < 0 || dayIndex >= days.length) return const [];
-    final day = days[dayIndex];
-    final meals = (day['meals'] as List?) ?? const [];
-    final out = <Map<String, dynamic>>[];
-    for (final m in meals) {
-      if (m is! Map) continue;
-      final mealType = m['meal_type']?.toString() ?? 'snack';
-      final foods = (m['foods'] as List?) ?? const [];
-      for (final f in foods) {
-        if (f is! Map) continue;
-        final grams = (f['grams'] as num?)?.toDouble() ?? 0;
-        out.add({
-          'meal_type': mealType,
-          'name': f['name']?.toString() ?? '',
-          'ingredients': const <String>[],
-          'calories': (f['kcal'] as num?)?.round() ?? 0,
-          'protein': (f['protein'] as num?)?.toDouble() ?? 0,
-          'carbs': (f['carbs'] as num?)?.toDouble() ?? 0,
-          'fats': (f['fat'] as num?)?.toDouble() ?? 0,
-          'porcion_g': grams.round(),
-        });
-      }
+  Future<void> _retryWeekPlan() async {
+    if (_loadingPlan || _loadingProfile) return;
+    setState(() {
+      _weekEpoch++;
+      _weekPlanError = null;
+      _weekPlanIndex = null;
+      _weekMenu = null;
+      _planRevision = null;
+      _items = [];
+    });
+    if (_plan == null) {
+      setState(() => _loadingProfile = true);
+      await _load();
+    } else {
+      await _generatePlan();
     }
-    return out;
   }
 
   // Disclaimer reforzado: GymGram entrega estimaciones nutricionales. NO
@@ -556,111 +531,57 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
     }
   }
 
-  // ── Persistencia de "cambios de comida" (swap) por día ──────────────────
-  String _variationsKey(int weekIndex) =>
-      'mealvar_${_userId ?? 'anon'}_${weekIndex}_$_selectedDayIndex';
-
-  Future<Map<int, int>> _loadVariations(int weekIndex) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_variationsKey(weekIndex));
-      if (raw == null || raw.isEmpty) return {};
-      final decoded = jsonDecode(raw) as Map<String, dynamic>;
-      return decoded.map((k, v) => MapEntry(int.parse(k), (v as num).toInt()));
-    } catch (_) {
-      return {};
-    }
-  }
-
-  Future<void> _saveVariations(int weekIndex, Map<int, int> v) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final encoded =
-          jsonEncode(v.map((k, val) => MapEntry(k.toString(), val)));
-      await prefs.setString(_variationsKey(weekIndex), encoded);
-    } catch (_) {}
-  }
-
-  /// Swap LOCAL de una comida: rota entre alimentos del mismo meal_type
-  /// presentes en OTROS dias de la misma semana cacheada. NO invoca IA.
   Future<void> _swapMeal(int itemIndex) async {
-    if (itemIndex < 0 || itemIndex >= _items.length) return;
-    final current = _items[itemIndex];
-    final mealType = current['meal_type']?.toString();
-    final currentName = current['name']?.toString();
-    if (mealType == null) return;
-
-    final days = _weekDays;
-    if (days == null || days.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Sin alternativas disponibles.')),
-      );
+    final menu = _weekMenu;
+    final weekIndex = _weekPlanIndex;
+    if (_logsLoading || _savingSwap || menu == null || weekIndex == null ||
+        _pendingPlanKeys.any((key) => key.item == itemIndex)) {
+      return;
+    }
+    final limits = _nutritionLimits;
+    final swap = menu.nextSwap(_selectedDayIndex, itemIndex, limits);
+    if (swap == null) {
+      _showLogError('No hay alternativas que mantengan tus metas.');
       return;
     }
 
-    // Junta candidatos de OTROS dias con mismo meal_type, excluyendo el actual
-    // y los nombres ya presentes en el dia actual (evita duplicados visuales).
-    final inDayNames = _items
-        .where((i) => i['meal_type'] == mealType)
-        .map((i) => i['name']?.toString().toLowerCase())
-        .whereType<String>()
-        .toSet();
+    final revision = _planRevision;
+    final uid = _userId;
+    if (revision != null && (!_swapsLoaded || uid == null)) {
+      _showLogError('No pudimos cargar tus cambios guardados. Vuelve a abrir Alimentación.');
+      return;
+    }
 
-    final candidates = <Map<String, dynamic>>[];
-    for (var d = 0; d < days.length; d++) {
-      if (d == _selectedDayIndex) continue;
-      final meals = (days[d]['meals'] as List?) ?? const [];
-      for (final m in meals) {
-        if (m is! Map) continue;
-        if (m['meal_type']?.toString() != mealType) continue;
-        final foods = (m['foods'] as List?) ?? const [];
-        for (final f in foods) {
-          if (f is! Map) continue;
-          final name = f['name']?.toString() ?? '';
-          if (name.isEmpty) continue;
-          if (name.toLowerCase() == (currentName ?? '').toLowerCase()) continue;
-          if (inDayNames.contains(name.toLowerCase())) continue;
-          candidates.add(Map<String, dynamic>.from(f));
-        }
+    setState(() => _savingSwap = true);
+    try {
+      if (revision != null) {
+        await Supabase.instance.client.from('nutrition_plan_swaps').upsert(
+          {
+            'user_id': uid,
+            'week_index': weekIndex,
+            'plan_revision': revision,
+            'day_index': swap.day,
+            'item_index': swap.item,
+            'source_day_index': swap.sourceDay,
+            'source_item_index': swap.sourceItem,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          },
+          onConflict: 'user_id,week_index,plan_revision,day_index,item_index',
+        );
       }
+      if (!mounted || !identical(_weekMenu, menu)) return;
+      if (menu.apply(swap, limits)) {
+        HapticFeedback.selectionClick();
+        setState(() {
+          _items = menu.itemsForDay(_selectedDayIndex);
+          _reconcilePlanChecks();
+        });
+      }
+    } catch (_) {
+      if (mounted) _showLogError('No pudimos guardar el cambio. Intenta otra vez.');
+    } finally {
+      if (mounted) setState(() => _savingSwap = false);
     }
-
-    if (candidates.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Sin alternativas disponibles.')),
-      );
-      return;
-    }
-
-    // Persistir el contador (sirve para elegir distinta opcion en clicks repetidos).
-    final selectedDate = _dateForDayIndex(_selectedDayIndex);
-    final weekIndex = _weeksSinceEpoch(selectedDate);
-    final next = Map<int, int>.from(_slotVariations);
-    final n = (next[itemIndex] ?? 0) + 1;
-    next[itemIndex] = n;
-    await _saveVariations(weekIndex, next);
-
-    final pick = candidates[n % candidates.length];
-    final grams = (pick['grams'] as num?)?.toDouble() ?? 0;
-    final replaced = <String, dynamic>{
-      'meal_type': mealType,
-      'name': pick['name']?.toString() ?? '',
-      'ingredients': const <String>[],
-      'calories': (pick['kcal'] as num?)?.round() ?? 0,
-      'protein': (pick['protein'] as num?)?.toDouble() ?? 0,
-      'carbs': (pick['carbs'] as num?)?.toDouble() ?? 0,
-      'fats': (pick['fat'] as num?)?.toDouble() ?? 0,
-      'porcion_g': grams.round(),
-    };
-
-    if (!mounted) return;
-    setState(() {
-      _items[itemIndex] = replaced;
-      _slotVariations = next;
-      _checkedKeys.removeWhere((k) => k.startsWith('$itemIndex:'));
-      _registeredLogIds.removeWhere((k, _) => k.startsWith('$itemIndex:'));
-    });
-    _reconcilePlanChecks();
   }
 
   /// Número de semana absoluto desde una referencia fija. Cambia cada lunes
@@ -678,29 +599,33 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
     return daysDiff ~/ 7;
   }
 
-  Future<void> _loadDailyLogs(DateTime date) async {
-    setState(() => _logsLoading = true);
+  Future<void> _loadDailyLogs(DateTime date, {bool showLoading = true}) async {
+    date = DateUtils.dateOnly(date);
+    if (!mounted || date != _selectedDate) return;
+    final request = ++_logRequest;
+    if (showLoading) setState(() => _logsLoading = true);
     try {
-      final results = await Future.wait([
-        FoodService.instance.getDailyLog(date),
-        FoodService.instance.getDailyTotals(date),
-      ]);
-      if (!mounted) return;
-      setState(() {
-        _dailyLogs = results[0] as List<FoodLog>;
-        _dailyTotals = results[1] as Map<String, double>;
-        _logsLoading = false;
-      });
+      while (mounted && request == _logRequest && date == _selectedDate) {
+        final revision = _logRevision;
+        final logs = await FoodService.instance.getDailyLog(date);
+        if (!mounted || request != _logRequest || date != _selectedDate) return;
+        // A write confirmed while this query was running. Discard the old read.
+        if (revision != _logRevision) continue;
+        setState(() {
+          _dailyLogs = logs;
+          _logsLoading = false;
+          _reconcilePlanChecks();
+        });
+        return;
+      }
     } catch (e) {
-      if (mounted) setState(() => _logsLoading = false);
+      if (mounted && request == _logRequest) {
+        setState(() => _logsLoading = false);
+      }
     }
   }
 
   int get _totalCalories => _plan?['total_calories'] as int? ?? 2000;
-  int get _consumedCalories => (_dailyTotals['kcal'] ?? 0).round();
-  int get _consumedProtein => (_dailyTotals['protein'] ?? 0).round();
-  int get _consumedCarbs => (_dailyTotals['carbs'] ?? 0).round();
-  int get _consumedFat => (_dailyTotals['fat'] ?? 0).round();
   int get _targetProtein => _plan?['protein_grams'] as int? ?? 0;
   int get _targetCarbs => _plan?['carbs_grams'] as int? ?? 0;
   int get _targetFat => _plan?['fats_grams'] as int? ?? 0;
@@ -709,8 +634,7 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
   /// existen en food_logs del día. Empareja 1-a-1 por tipo + nombre para no
   /// checkear dos unidades con el mismo log.
   void _reconcilePlanChecks() {
-    final checked = <String>{};
-    final ids = <String, String>{};
+    final ids = <_PlanUnit, String>{};
     final consumed = <String>{}; // ids de logs ya emparejados
 
     void match(int i, int c, String? name, String mealType) {
@@ -718,9 +642,7 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
       for (final log in _dailyLogs) {
         if (consumed.contains(log.id)) continue;
         if (log.mealType == mealType && log.foodName == name) {
-          final key = '$i:$c';
-          checked.add(key);
-          ids[key] = log.id;
+          ids[(item: i, component: c)] = log.id;
           consumed.add(log.id);
           break;
         }
@@ -742,68 +664,88 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
         }
       }
     }
-    if (!mounted) return;
+    _registeredLogIds = ids;
+  }
+
+  Set<_PlanUnit> get _pendingPlanKeys => {
+    for (final (date, key) in _pendingPlanAdds.keys)
+      if (date == _selectedDate) key,
+    for (final entry in _registeredLogIds.entries)
+      if (_pendingLogDeletes.contains(entry.value)) entry.key,
+  };
+
+  Future<void> _togglePlanUnit(_PlanUnit key) async {
+    if (_logsLoading || _pendingPlanKeys.contains(key)) return;
+    final date = _selectedDate;
+    final existingId = _registeredLogIds[key];
+    if (existingId != null) {
+      HapticFeedback.selectionClick();
+      await _removeDailyLog(existingId);
+      return;
+    }
+
+    final item = _items.asMap()[key.item];
+    if (item == null) return;
+    final components =
+        (item['components'] as List?)?.cast<Map<String, dynamic>>();
+    final component = components?.asMap()[key.component];
+    if (key.component >= 0 && component == null) return;
+    final pending = (date, key);
+    HapticFeedback.selectionClick();
+    setState(() => _pendingPlanAdds[pending] = item['name'] as String?);
+    try {
+      final service = FoodService.instance;
+      final log = component == null
+          ? await service.logPlanMeal(item, date: date)
+          : await service.logPlanComponent(
+              component,
+              item['meal_type'] as String? ?? 'snack',
+              date: date,
+            );
+      if (!mounted || date != _selectedDate) return;
+      _applyLogChange(removedId: log.id, added: log);
+    } catch (e) {
+      if (mounted) {
+        _showLogError('No pudimos registrar el alimento. Intenta otra vez.');
+      }
+    } finally {
+      if (mounted) setState(() => _pendingPlanAdds.remove(pending));
+    }
+  }
+
+  Future<void> _removeDailyLog(String logId) async {
+    if (_pendingLogDeletes.contains(logId)) return;
+    final date = _selectedDate;
+    setState(() => _pendingLogDeletes.add(logId));
+    try {
+      await FoodService.instance.deleteFoodLog(logId);
+      if (!mounted || date != _selectedDate) return;
+      _applyLogChange(removedId: logId);
+    } catch (e) {
+      if (mounted) {
+        _showLogError('No pudimos quitar el alimento. Intenta otra vez.');
+      }
+    } finally {
+      if (mounted) setState(() => _pendingLogDeletes.remove(logId));
+    }
+  }
+
+  void _applyLogChange({required String removedId, FoodLog? added}) {
     setState(() {
-      _checkedKeys
-        ..clear()
-        ..addAll(checked);
-      _registeredLogIds = ids;
+      _logRevision++;
+      _dailyLogs = [
+        for (final log in _dailyLogs)
+          if (log.id != removedId) log,
+        if (added != null) added,
+      ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+      _reconcilePlanChecks();
     });
   }
 
-  /// Registra (o elimina) una unidad del plan (alimento simple o receta) en el
-  /// registro real del día. key = "itemIndex:compIndex" (compIndex -1 = receta).
-  Future<void> _togglePlanUnit(String key) async {
-    if (_togglingKey.isNotEmpty) return; // evita doble tap mientras procesa
-    final messenger = ScaffoldMessenger.of(context);
-    final date = _dateForDayIndex(_selectedDayIndex);
-    final parts = key.split(':');
-    final itemIndex = int.parse(parts[0]);
-    final compIndex = int.parse(parts[1]);
-    if (itemIndex >= _items.length) return;
-    final item = _items[itemIndex];
-    final existingId = _registeredLogIds[key];
-
-    setState(() => _togglingKey = key);
-    try {
-      if (existingId != null) {
-        await FoodService.instance.deleteFoodLog(existingId);
-      } else if (compIndex < 0) {
-        final cals = item['calories'] as int? ?? 0;
-        if (cals <= 0) {
-          setState(() => _togglingKey = '');
-          return;
-        }
-        await FoodService.instance.logPlanMeal(item, date: date);
-      } else {
-        final comps =
-            (item['components'] as List).cast<Map<String, dynamic>>();
-        await FoodService.instance.logPlanComponent(
-          comps[compIndex],
-          item['meal_type'] as String? ?? 'snack',
-          date: date,
-        );
-      }
-      await _loadDailyLogs(date);
-      _reconcilePlanChecks();
-      if (mounted && existingId == null) {
-        messenger.showSnackBar(const SnackBar(
-          content: Text('Registrado en tu día'),
-          backgroundColor: Color(0xFF00BFFF),
-          duration: Duration(milliseconds: 1400),
-          behavior: SnackBarBehavior.floating,
-        ));
-      }
-    } catch (e) {
-      if (mounted) {
-        messenger.showSnackBar(SnackBar(
-          content: Text('No se pudo actualizar: $e'),
-          backgroundColor: Colors.red,
-        ));
-      }
-    } finally {
-      if (mounted) setState(() => _togglingKey = '');
-    }
+  void _showLogError(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+    );
   }
 
   // Fija el contador exacto al tocar un vaso (permite subir o bajar).
@@ -930,152 +872,165 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
         date: _dateForDayIndex(_selectedDayIndex),
       ),
     );
-    if (saved == true) _loadDailyLogs(_dateForDayIndex(_selectedDayIndex));
+    if (saved == true) _loadDailyLogs(_selectedDate, showLoading: false);
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_isLoading) {
-      // SmartAiLoading: skeleton primero, AiPlanLoading despues de 2.5s
-      // si la edge function aun no responde (caso primera vez sin cache).
-      return const Scaffold(
-        backgroundColor: Color(0xFFF5F5F5),
-        body: SafeArea(
-          child: SmartAiLoading(
-            kind: AiPlanKind.nutrition,
-            skeleton: MealSkeletonList(count: 3),
-          ),
-        ),
-      );
-    }
+    final visibleLogs = [
+      for (final log in _dailyLogs)
+        if (!_pendingLogDeletes.contains(log.id)) log,
+    ];
+    final totals = FoodService.totalsForLogs(visibleLogs);
+    final checkedKeys = {
+      for (final entry in _registeredLogIds.entries)
+        if (!_pendingLogDeletes.contains(entry.value)) entry.key,
+      for (final MapEntry(key: (date, unit), value: name)
+          in _pendingPlanAdds.entries)
+        if (date == _selectedDate && _items.asMap()[unit.item]?['name'] == name)
+          unit,
+    };
 
     return Scaffold(
-      backgroundColor: const Color(0xFFF5F5F5),
-      floatingActionButton: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          if (_isPaid) ...[
-            FloatingActionButton.small(
-              heroTag: 'scanFood',
-              onPressed: _scanFood,
-              backgroundColor: Colors.white,
-              foregroundColor: const Color(0xFF00BFFF),
-              elevation: 2,
-              child: const Icon(PhosphorIconsFill.camera),
+      backgroundColor: dashboardBackground,
+      bottomNavigationBar: DashboardActionDock(
+        child: Row(
+          children: [
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: () async {
+                  final date = _selectedDate;
+                  final result = await Navigator.push<bool>(
+                    context,
+                    MaterialPageRoute(
+                      builder:
+                          (_) => FoodSearchScreen(
+                            initialMealType: _suggestedMealType(),
+                            date: date,
+                          ),
+                    ),
+                  );
+                  if (result == true && mounted) {
+                    _loadDailyLogs(date, showLoading: false);
+                  }
+                },
+                icon: const Icon(PhosphorIconsRegular.plus, size: 20),
+                label: const Text('Agregar alimento'),
+                style: dashboardActionStyle(context),
+              ),
             ),
-            const SizedBox(height: 12),
-          ],
-          FloatingActionButton.extended(
-            heroTag: 'addFood',
-            onPressed: () async {
-              final result = await Navigator.push<bool>(
-                context,
-                MaterialPageRoute(
-                  builder: (_) =>
-                      FoodSearchScreen(initialMealType: _suggestedMealType()),
+            if (_isPaid) ...[
+              const SizedBox(width: 10),
+              IconButton(
+                tooltip: 'Escanear alimento',
+                onPressed: _scanFood,
+                icon: const Icon(PhosphorIconsRegular.camera),
+                style: IconButton.styleFrom(
+                  foregroundColor: dashboardBlue,
+                  backgroundColor: const Color(0xFFE8F4FA),
+                  minimumSize: const Size.square(50),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(15),
+                  ),
                 ),
-              );
-              if (result == true) {
-                _loadDailyLogs(_dateForDayIndex(_selectedDayIndex));
-              }
-            },
-            backgroundColor: const Color(0xFF00BFFF),
-            foregroundColor: Colors.white,
-            icon: const Icon(PhosphorIconsFill.plusCircle),
-            label: const Text(
-              'Agregar alimento',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ),
-        ],
+              ),
+            ],
+          ],
+        ),
       ),
       body: CustomScrollView(
         slivers: [
           SliverAppBar(
             pinned: true,
-            backgroundColor: Colors.white,
-            elevation: 0,
+            backgroundColor: dashboardBackground,
+            foregroundColor: dashboardInk,
+            surfaceTintColor: Colors.transparent,
+            scrolledUnderElevation: 0,
             title: const Text(
               'Alimentación',
               style: TextStyle(
-                color: Colors.black87,
-                fontWeight: FontWeight.w700,
-                fontSize: 18,
+                fontWeight: FontWeight.w800,
+                fontSize: 26,
+                letterSpacing: -0.6,
               ),
             ),
-            centerTitle: true,
+            centerTitle: false,
           ),
 
           // Selector de día
-          SliverToBoxAdapter(child: _buildDaySelector()),
-
-          if (_eatingDisorderRisk)
-            SliverToBoxAdapter(child: _buildSafetyInfoBanner()),
-            if (_isVegan) SliverToBoxAdapter(child: _buildVeganB12Banner()),
-
-          // Tarjeta de calorías + macros
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-              child: _CalorieCard(
-                consumed: _consumedCalories,
-                target: _totalCalories,
-                consumedProtein: _consumedProtein,
-                consumedCarbs: _consumedCarbs,
-                consumedFat: _consumedFat,
-                targetProtein: _targetProtein,
-                targetCarbs: _targetCarbs,
-                targetFat: _targetFat,
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
+              child: DashboardWeek(
+                selectedDay: _selectedDayIndex,
+                onSelect: _selectDay,
               ),
             ),
           ),
 
-          // Mi registro del día
+          if (_eatingDisorderRisk)
+            SliverToBoxAdapter(child: _buildSafetyInfoBanner()),
+          if (_isVegan) SliverToBoxAdapter(child: _buildVeganB12Banner()),
+
+          // Tarjeta de calorías + macros
+          if (_plan != null) SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: DashboardReveal(
+                key: ValueKey(_selectedDayIndex),
+                child: _CalorieCard(
+                  loading: _logsLoading,
+                  consumed: totals['kcal']!.round(),
+                  target: _totalCalories,
+                  consumedProtein: totals['protein']!.round(),
+                  consumedCarbs: totals['carbs']!.round(),
+                  consumedFat: totals['fat']!.round(),
+                  targetProtein: _targetProtein,
+                  targetCarbs: _targetCarbs,
+                  targetFat: _targetFat,
+                ),
+              ),
+            ),
+          ),
+
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: _loadingProfile || _loadingPlan
+                  ? const _NutritionPlanUnavailable(
+                      message: 'Preparando tu plan semanal…',
+                      loading: true,
+                    )
+                  : _weekPlanError != null
+                  ? _NutritionPlanUnavailable(
+                      message: _weekPlanError!,
+                      onRetry: _canRetryWeekPlan ? _retryWeekPlan : null,
+                    )
+                  : _PlanSection(
+                      plan: _plan,
+                      items: _items,
+                      checkedKeys: checkedKeys,
+                      pendingKeys: _pendingPlanKeys,
+                      mealOrder: _mealOrder,
+                      mealLabel: _mealLabel,
+                      mealIcon: _mealIcon,
+                      dayIndex: _selectedDayIndex,
+                      onToggle: _logsLoading || _savingSwap ? null : _togglePlanUnit,
+                      onSwap: _swapMeal,
+                    ),
+            ),
+          ),
+
           SliverToBoxAdapter(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
               child: _MyLogSection(
-                logs: _dailyLogs,
+                logs: visibleLogs,
                 loading: _logsLoading,
                 mealLabel: _mealLabel,
                 mealIcon: _mealIcon,
                 mealOrder: _mealOrder,
-                onDelete: (logId) async {
-                  final messenger = ScaffoldMessenger.of(context);
-                  try {
-                    await FoodService.instance.deleteFoodLog(logId);
-                  } catch (e) {
-                    messenger.showSnackBar(
-                      SnackBar(
-                        content: Text('No se pudo eliminar: $e'),
-                        backgroundColor: Colors.red,
-                      ),
-                    );
-                  }
-                  if (mounted) {
-                    await _loadDailyLogs(_dateForDayIndex(_selectedDayIndex));
-                    _reconcilePlanChecks();
-                  }
-                },
-              ),
-            ),
-          ),
-
-          // Plan sugerido (colapsable)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-              child: _PlanSection(
-                plan: _plan,
-                items: _items,
-                checkedKeys: _checkedKeys,
-                mealOrder: _mealOrder,
-                mealLabel: _mealLabel,
-                hasLogs: _dailyLogs.isNotEmpty,
-                onToggle: _togglePlanUnit,
-                togglingKey: _togglingKey,
-                onSwap: _swapMeal,
+                onDelete: _removeDailyLog,
               ),
             ),
           ),
@@ -1108,8 +1063,6 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
               ),
             ),
           ),
-
-          const SliverToBoxAdapter(child: SizedBox(height: 100)),
         ],
       ),
     );
@@ -1165,11 +1118,7 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(
-              Icons.info_outline,
-              size: 18,
-              color: Colors.blue.shade700,
-            ),
+            Icon(Icons.info_outline, size: 18, color: Colors.blue.shade700),
             const SizedBox(width: 10),
             Expanded(
               child: Text(
@@ -1189,87 +1138,9 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
       ),
     );
   }
-
-  Widget _buildDaySelector() {
-    final now = DateTime.now();
-    final todayIndex = now.weekday - 1;
-
-    return Container(
-      color: Colors.white,
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
-      margin: const EdgeInsets.only(bottom: 12),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: List.generate(7, (i) {
-          final isSelected = i == _selectedDayIndex;
-          final isToday = i == todayIndex;
-
-          return GestureDetector(
-            onTap: () {
-              if (_selectedDayIndex == i) return;
-              setState(() => _selectedDayIndex = i);
-              _refreshSelectedDay();
-            },
-            child: Column(
-              children: [
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 180),
-                  width: 40,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: isSelected ? const Color(0xFF00BFFF) : Colors.transparent,
-                    borderRadius: BorderRadius.circular(12),
-                    border: isToday && !isSelected
-                        ? Border.all(color: const Color(0xFF00BFFF), width: 1.5)
-                        : null,
-                  ),
-                  alignment: Alignment.center,
-                  child: Text(
-                    _days[i],
-                    style: TextStyle(
-                      color: isSelected
-                          ? Colors.white
-                          : isToday
-                              ? const Color(0xFF00BFFF)
-                              : Colors.black54,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 4),
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 180),
-                  width: 4,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: isToday && !isSelected
-                        ? const Color(0xFF00BFFF)
-                        : Colors.transparent,
-                  ),
-                ),
-              ],
-            ),
-          );
-        }),
-      ),
-    );
-  }
 }
 
-// ─── Calorie Arc Card ────────────────────────────────────────────────────────
-
 class _CalorieCard extends StatelessWidget {
-  final int consumed;
-  final int target;
-  final int consumedProtein;
-  final int consumedCarbs;
-  final int consumedFat;
-  final int targetProtein;
-  final int targetCarbs;
-  final int targetFat;
-
   const _CalorieCard({
     required this.consumed,
     required this.target,
@@ -1279,94 +1150,166 @@ class _CalorieCard extends StatelessWidget {
     required this.targetProtein,
     required this.targetCarbs,
     required this.targetFat,
+    required this.loading,
   });
+
+  final int consumed;
+  final int target;
+  final int consumedProtein;
+  final int consumedCarbs;
+  final int consumedFat;
+  final int targetProtein;
+  final int targetCarbs;
+  final int targetFat;
+  final bool loading;
 
   @override
   Widget build(BuildContext context) {
     final progress = target > 0 ? (consumed / target).clamp(0.0, 1.0) : 0.0;
     final remaining = target - consumed;
-    final over = remaining < 0;
-    const overColor = Color(0xFFE67E22);
-
+    const secondary = Color(0xFFBFDEEE);
+    const track = Color(0xFF355069);
+    final accent =
+        remaining < 0 && !loading ? const Color(0xFFFFC37C) : dashboardCyan;
+    final macros = [
+      _MacroBar(
+        label: 'Proteína',
+        consumed: consumedProtein,
+        target: targetProtein,
+        color: const Color(0xFF8EC4FF),
+        loading: loading,
+      ),
+      _MacroBar(
+        label: 'Carbos',
+        consumed: consumedCarbs,
+        target: targetCarbs,
+        color: const Color(0xFFFFC37C),
+        loading: loading,
+      ),
+      _MacroBar(
+        label: 'Grasas',
+        consumed: consumedFat,
+        target: targetFat,
+        color: const Color(0xFF8CE2BC),
+        loading: loading,
+      ),
+    ];
     return Container(
       padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFFE8E8E8)),
-      ),
+      decoration: dashboardHeroDecoration(),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SizedBox(
-            height: 150,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                CustomPaint(
-                  size: const Size(180, 150),
-                  painter: _CalorieArcPainter(progress: progress, over: over),
-                ),
-                // Texto anclado arriba para que la separación con el arco
-                // sea determinista en cualquier dispositivo (no se solapa).
-                Align(
-                  alignment: Alignment.topCenter,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const SizedBox(height: 62),
-                      Text(
-                        '$consumed',
-                      style: const TextStyle(
-                        fontSize: 28,
-                        fontWeight: FontWeight.w800,
-                        color: Colors.black87,
+          const Text(
+            'Calorías del día',
+            style: TextStyle(
+              color: secondary,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text.rich(
+                      TextSpan(
+                        style: const TextStyle(color: Colors.white),
+                        children: [
+                          TextSpan(
+                            text: loading ? '—' : '$consumed',
+                            style: const TextStyle(
+                              fontSize: 40,
+                              height: 1.05,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -1.5,
+                            ),
+                          ),
+                          const TextSpan(
+                            text: ' kcal',
+                            style: TextStyle(
+                              color: secondary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
+                    const SizedBox(height: 5),
                     Text(
-                      'de $target kcal',
-                      style: const TextStyle(fontSize: 13, color: Colors.black45),
+                      'Meta diaria · $target kcal',
+                      style: const TextStyle(color: secondary, fontSize: 13),
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 6),
                     Text(
-                      over
-                          ? '+${-remaining} kcal sobre la meta'
-                          : 'te faltan $remaining kcal',
+                      loading
+                          ? 'Cargando registro…'
+                          : remaining < 0
+                          ? '${-remaining} kcal sobre la meta'
+                          : remaining == 0
+                          ? 'Meta alcanzada'
+                          : '$remaining kcal restantes',
                       style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: over ? overColor : const Color(0xFF00BFFF),
+                        color: accent,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ],
                 ),
+              ),
+              const SizedBox(width: 12),
+              ExcludeSemantics(
+                child: SizedBox.square(
+                  dimension: 62,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    fit: StackFit.expand,
+                    children: [
+                      TweenAnimationBuilder<double>(
+                        tween: Tween(begin: 0, end: loading ? 0 : progress),
+                        duration: dashboardMotion(context, 320),
+                        curve: Curves.easeOutCubic,
+                        builder:
+                            (context, value, _) => CircularProgressIndicator(
+                              value: value,
+                              strokeWidth: 5,
+                              strokeCap: StrokeCap.round,
+                              backgroundColor: track,
+                              color: accent,
+                            ),
+                      ),
+                      Icon(PhosphorIconsRegular.flame, color: accent, size: 25),
+                    ],
+                  ),
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              _MacroBar(
-                label: 'Proteína',
-                consumed: consumedProtein,
-                target: targetProtein,
-                color: const Color(0xFF5B8DEF),
-              ),
-              const SizedBox(width: 12),
-              _MacroBar(
-                label: 'Carbos',
-                consumed: consumedCarbs,
-                target: targetCarbs,
-                color: const Color(0xFFF5A623),
-              ),
-              const SizedBox(width: 12),
-              _MacroBar(
-                label: 'Grasas',
-                consumed: consumedFat,
-                target: targetFat,
-                color: const Color(0xFF7ED321),
               ),
             ],
+          ),
+          const SizedBox(height: 14),
+          const Divider(height: 1, color: track),
+          const SizedBox(height: 14),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              if (MediaQuery.textScalerOf(context).scale(13) > 17 ||
+                  constraints.maxWidth < 228) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 10,
+                  children: macros,
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 12,
+                children:
+                    macros.map((macro) => Expanded(child: macro)).toList(),
+              );
+            },
           ),
         ],
       ),
@@ -1374,126 +1317,54 @@ class _CalorieCard extends StatelessWidget {
   }
 }
 
-class _CalorieArcPainter extends CustomPainter {
-  final double progress;
-  final bool over;
-  const _CalorieArcPainter({required this.progress, this.over = false});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final cx = size.width / 2;
-    final cy = size.height * 0.85;
-    final radius = size.width * 0.44;
-    final strokeW = 12.0;
-
-    final trackPaint = Paint()
-      ..color = const Color(0xFFEEEEEE)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeW
-      ..strokeCap = StrokeCap.round;
-
-    final fillPaint = Paint()
-      ..color = over ? const Color(0xFFE67E22) : const Color(0xFF00BFFF)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeW
-      ..strokeCap = StrokeCap.round;
-
-    final startAngle = pi;
-    final sweepAngle = pi;
-
-    canvas.drawArc(
-      Rect.fromCircle(center: Offset(cx, cy), radius: radius),
-      startAngle,
-      sweepAngle,
-      false,
-      trackPaint,
-    );
-
-    if (progress > 0) {
-      canvas.drawArc(
-        Rect.fromCircle(center: Offset(cx, cy), radius: radius),
-        startAngle,
-        sweepAngle * progress,
-        false,
-        fillPaint,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(_CalorieArcPainter old) =>
-      old.progress != progress || old.over != over;
-}
-
 class _MacroBar extends StatelessWidget {
-  final String label;
-  final int consumed;
-  final int target;
-  final Color color;
-
   const _MacroBar({
     required this.label,
     required this.consumed,
     required this.target,
     required this.color,
+    required this.loading,
   });
+
+  final String label;
+  final int consumed;
+  final int target;
+  final Color color;
+  final bool loading;
 
   @override
   Widget build(BuildContext context) {
-    final progress = target > 0 ? (consumed / target).clamp(0.0, 1.0) : 0.0;
-    final remaining = target - consumed;
-    final over = remaining < 0;
-    final met = remaining <= 0;
-    // Verde al cumplir; naranja si se pasa bastante (>10%).
-    const overColor = Color(0xFFE67E22);
-    final barColor = (over && consumed > target * 1.10) ? overColor : color;
-    final String statusText;
-    if (over) {
-      statusText = '+${(-remaining)}g';
-    } else if (met) {
-      statusText = '✓ meta';
-    } else {
-      statusText = 'faltan ${remaining}g';
-    }
-    return Expanded(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '$consumed / ${target}g',
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.bold,
-              color: barColor,
-            ),
+    final progress =
+        target > 0 && !loading ? (consumed / target).clamp(0.0, 1.0) : 0.0;
+    final amount = loading ? '—' : '$consumed';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            color: color,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
           ),
-          const SizedBox(height: 4),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: LinearProgressIndicator(
-              value: progress,
-              minHeight: 4,
-              backgroundColor: color.withValues(alpha: 0.15),
-              valueColor: AlwaysStoppedAnimation<Color>(barColor),
-            ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          target > 0 ? '$amount / $target g' : '$amount g',
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
           ),
-          const SizedBox(height: 4),
-          Text(
-            label,
-            style: const TextStyle(fontSize: 11, color: Colors.black45),
-          ),
-          Text(
-            statusText,
-            style: TextStyle(
-              fontSize: 10,
-              color: over
-                  ? overColor
-                  : (met ? const Color(0xFF4CAF50) : Colors.black38),
-              fontWeight: met ? FontWeight.w600 : FontWeight.normal,
-            ),
-          ),
-        ],
-      ),
+        ),
+        const SizedBox(height: 7),
+        DashboardProgress(
+          value: progress,
+          color: color,
+          track: const Color(0xFF355069),
+          height: 4,
+        ),
+      ],
     );
   }
 }
@@ -1524,36 +1395,39 @@ class _MyLogSection extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFFE8E8E8)),
+        border: Border.all(color: dashboardBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const Text(
-                'Mi registro del día',
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  color: Colors.black87,
+              const Expanded(
+                child: Text(
+                  'Mi registro del día',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                    color: dashboardInk,
+                  ),
                 ),
               ),
-              const Spacer(),
-              if (logs.isNotEmpty)
+              if (logs.isNotEmpty && !loading)
                 Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF00BFFF).withValues(alpha: 0.1),
+                    color: const Color(0xFFE8F4FA),
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
                     '${logs.length} alimento${logs.length == 1 ? '' : 's'}',
                     style: const TextStyle(
                       fontSize: 12,
-                      color: Color(0xFF00BFFF),
-                      fontWeight: FontWeight.w600,
+                      color: dashboardBlue,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                 ),
@@ -1568,7 +1442,7 @@ class _MyLogSection extends StatelessWidget {
               ),
             )
           else if (logs.isEmpty)
-            _EmptyLog()
+            const _EmptyLog()
           else
             _LogList(
               logs: logs,
@@ -1584,27 +1458,38 @@ class _MyLogSection extends StatelessWidget {
 }
 
 class _EmptyLog extends StatelessWidget {
+  const _EmptyLog();
+
   @override
   Widget build(BuildContext context) {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(vertical: 28),
+      padding: const EdgeInsets.fromLTRB(16, 18, 16, 20),
+      decoration: BoxDecoration(
+        color: dashboardBackground,
+        borderRadius: BorderRadius.circular(14),
+      ),
       child: Column(
         children: [
-          Icon(PhosphorIconsRegular.bowlFood, size: 40, color: Colors.black12),
+          const Icon(
+            PhosphorIconsRegular.bowlFood,
+            size: 27,
+            color: dashboardBlue,
+          ),
           const SizedBox(height: 10),
           const Text(
-            'Sin registros aún',
+            'Aún no hay alimentos registrados',
+            textAlign: TextAlign.center,
             style: TextStyle(
               fontWeight: FontWeight.w600,
               fontSize: 14,
-              color: Colors.black45,
+              color: dashboardInk,
             ),
           ),
           const SizedBox(height: 4),
           const Text(
-            'Toca "Agregar alimento" para registrar lo que comiste',
-            style: TextStyle(fontSize: 12, color: Colors.black38),
+            'Marca un alimento del plan o agrégalo con la búsqueda.',
+            style: TextStyle(fontSize: 12, color: dashboardMuted),
             textAlign: TextAlign.center,
           ),
         ],
@@ -1689,23 +1574,26 @@ class _LogItem extends StatelessWidget {
         padding: const EdgeInsets.only(right: 16),
         margin: const EdgeInsets.only(bottom: 8),
         decoration: BoxDecoration(
-          color: const Color(0xFFFF4D4D),
+          color: const Color(0xFFAA3F48),
           borderRadius: BorderRadius.circular(12),
         ),
         child: const Icon(PhosphorIconsRegular.trash, color: Colors.white, size: 22),
       ),
-      onDismissed: (_) => onDelete(log.id),
+      confirmDismiss: (_) async {
+        await onDelete(log.id);
+        return false;
+      },
       child: Container(
         margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: const Color(0xFFF9F9F9),
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: const Color(0xFFEEEEEE)),
+          color: dashboardBackground,
+          borderRadius: BorderRadius.circular(14),
         ),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            FoodIcon(foodName: log.foodName, size: 36),
+            FoodIcon(foodName: log.foodName, size: 40, subtle: true),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -1714,55 +1602,56 @@ class _LogItem extends StatelessWidget {
                   Text(
                     log.foodName,
                     style: const TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 13,
-                      color: Colors.black87,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 14,
+                      color: dashboardInk,
                     ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 3),
                   Text(
                     log.portionLabel,
-                    style: const TextStyle(fontSize: 12, color: Colors.black45),
+                    style: const TextStyle(fontSize: 12, color: dashboardMuted),
                   ),
+                  if (log.proteinTotal != null ||
+                      log.carbsTotal != null ||
+                      log.fatTotal != null) ...[
+                    const SizedBox(height: 5),
+                    Wrap(
+                      spacing: 4,
+                      runSpacing: 4,
+                      children: [
+                        if (log.proteinTotal != null)
+                          _MiniChip(
+                            label: 'P ${log.proteinTotal!.toStringAsFixed(0)} g',
+                            color: const Color(0xFF285DA4),
+                          ),
+                        if (log.carbsTotal != null)
+                          _MiniChip(
+                            label: 'C ${log.carbsTotal!.toStringAsFixed(0)} g',
+                            color: const Color(0xFF8C4E09),
+                          ),
+                        if (log.fatTotal != null)
+                          _MiniChip(
+                            label: 'G ${log.fatTotal!.toStringAsFixed(0)} g',
+                            color: const Color(0xFF236D48),
+                          ),
+                      ],
+                    ),
+                  ],
                 ],
               ),
             ),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                if (log.kcalTotal != null)
-                  Text(
-                    '${log.kcalTotal!.toStringAsFixed(0)} kcal',
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.black87,
-                    ),
-                  ),
-                const SizedBox(height: 4),
-                Row(
-                  children: [
-                    if (log.proteinTotal != null)
-                      _MiniChip(
-                        label: 'P ${log.proteinTotal!.toStringAsFixed(0)}g',
-                        color: const Color(0xFF5B8DEF),
-                      ),
-                    if (log.carbsTotal != null)
-                      _MiniChip(
-                        label: 'C ${log.carbsTotal!.toStringAsFixed(0)}g',
-                        color: const Color(0xFFF5A623),
-                      ),
-                    if (log.fatTotal != null)
-                      _MiniChip(
-                        label: 'G ${log.fatTotal!.toStringAsFixed(0)}g',
-                        color: const Color(0xFF7ED321),
-                      ),
-                  ],
+            if (log.kcalTotal != null) ...[
+              const SizedBox(width: 8),
+              Text(
+                '${log.kcalTotal!.toStringAsFixed(0)} kcal',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                  color: dashboardInk,
                 ),
-              ],
-            ),
+              ),
+            ],
           ],
         ),
       ),
@@ -1778,8 +1667,7 @@ class _MiniChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      margin: const EdgeInsets.only(left: 4),
-      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.1),
         borderRadius: BorderRadius.circular(5),
@@ -1794,26 +1682,67 @@ class _MiniChip extends StatelessWidget {
 
 // ─── Plan Section ────────────────────────────────────────────────────────────
 
+class _NutritionPlanUnavailable extends StatelessWidget {
+  const _NutritionPlanUnavailable({
+    required this.message,
+    this.onRetry,
+    this.loading = false,
+  });
+
+  final String message;
+  final VoidCallback? onRetry;
+  final bool loading;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: dashboardBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Plan sugerido',
+              style: TextStyle(fontWeight: FontWeight.w800, color: dashboardInk)),
+          const SizedBox(height: 6),
+          Text(message, style: const TextStyle(color: dashboardMuted)),
+          if (loading) ...[
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(color: dashboardBlue),
+          ],
+          if (onRetry != null)
+            TextButton(onPressed: onRetry, child: const Text('Reintentar')),
+        ],
+      ),
+    );
+  }
+}
+
 class _PlanSection extends StatelessWidget {
   final Map<String, dynamic>? plan;
   final List<Map<String, dynamic>> items;
-  final Set<String> checkedKeys;
+  final Set<_PlanUnit> checkedKeys;
+  final Set<_PlanUnit> pendingKeys;
   final List<String> mealOrder;
   final Map<String, String> mealLabel;
-  final bool hasLogs;
-  final void Function(String) onToggle;
-  final String togglingKey;
+  final Map<String, IconData> mealIcon;
+  final int dayIndex;
+  final void Function(_PlanUnit)? onToggle;
   final void Function(int) onSwap;
 
   const _PlanSection({
     required this.plan,
     required this.items,
     required this.checkedKeys,
+    required this.pendingKeys,
     required this.mealOrder,
     required this.mealLabel,
-    required this.hasLogs,
+    required this.mealIcon,
+    required this.dayIndex,
     required this.onToggle,
-    required this.togglingKey,
     required this.onSwap,
   });
 
@@ -1821,61 +1750,91 @@ class _PlanSection extends StatelessWidget {
   Widget build(BuildContext context) {
     if (plan == null) return const SizedBox.shrink();
 
+    final groups = <String, List<MapEntry<int, Map<String, dynamic>>>>{};
+    for (final entry in items.asMap().entries) {
+      final type = entry.value['meal_type'] as String? ?? 'snack';
+      groups.putIfAbsent(type, () => []).add(entry);
+    }
+    final orderedTypes = [
+      ...mealOrder.where(groups.containsKey),
+      ...groups.keys.where((type) => !mealOrder.contains(type)),
+    ];
+
     return Container(
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFFE8E8E8)),
+        border: Border.all(color: dashboardBorder),
       ),
       child: Theme(
         data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
         child: ExpansionTile(
-          initiallyExpanded: !hasLogs,
-          leading: const Icon(
-            PhosphorIconsRegular.sparkle,
-            color: Color(0xFF00BFFF),
-            size: 20,
+          initiallyExpanded: true,
+          tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+          expansionAnimationStyle: AnimationStyle(
+            duration: dashboardMotion(context, 220),
+            curve: Curves.easeOutCubic,
+          ),
+          leading: const _MealIcon(
+            icon: PhosphorIconsRegular.listChecks,
           ),
           title: const Text(
-            'Plan sugerido por IA',
+            'Tu plan de comidas',
             style: TextStyle(
-              fontWeight: FontWeight.w700,
-              fontSize: 14,
-              color: Colors.black87,
+              fontWeight: FontWeight.w800,
+              fontSize: 16,
+              color: dashboardInk,
             ),
           ),
           subtitle: const Text(
-            'Toca un alimento para registrarlo · "Cambiar" para otra opción',
-            style: TextStyle(fontSize: 12, color: Colors.black45),
+            'Marca lo que comiste',
+            style: TextStyle(fontSize: 12, color: dashboardMuted),
           ),
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  for (final type in orderedTypes)
+                    DashboardReveal(
+                      key: ValueKey((dayIndex, type)),
+                      child: _MealSection(
+                        title: mealLabel[type] ?? type,
+                        icon: mealIcon[type] ?? PhosphorIconsRegular.bowlFood,
+                        items: groups[type]!,
+                        checkedKeys: checkedKeys,
+                        pendingKeys: pendingKeys,
+                        onToggle: onToggle,
+                        onSwap: onSwap,
+                      ),
+                    ),
                   _NutritionSummaryCard(plan: plan!),
-                  const SizedBox(height: 12),
-                  ...mealOrder.map((type) {
-                    final group =
-                        items.where((m) => m['meal_type'] == type).toList();
-                    if (group.isEmpty) return const SizedBox.shrink();
-                    return _MealSection(
-                      title: mealLabel[type] ?? type,
-                      items: group,
-                      allItems: items,
-                      checkedKeys: checkedKeys,
-                      onToggle: onToggle,
-                      togglingKey: togglingKey,
-                      onSwap: onSwap,
-                    );
-                  }),
                 ],
               ),
             ),
           ],
         ),
       ),
+    );
+  }
+}
+
+class _MealIcon extends StatelessWidget {
+  const _MealIcon({required this.icon});
+
+  final IconData icon;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 34,
+      height: 34,
+      decoration: BoxDecoration(
+        color: const Color(0xFFE8EFF4),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Icon(icon, size: 18, color: dashboardBlue),
     );
   }
 }
@@ -1891,7 +1850,7 @@ class _WaterSection extends StatelessWidget {
   final ValueChanged<int> onSetGlasses;
   final VoidCallback onReset;
 
-  static const Color _blue = Color(0xFF00BFFF);
+  static const Color _blue = dashboardBlue;
 
   const _WaterSection({
     required this.count,
@@ -1917,75 +1876,59 @@ class _WaterSection extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFFE8E8E8)),
+        border: Border.all(color: dashboardBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          const Row(
             children: [
-              const Icon(PhosphorIconsRegular.drop, color: _blue, size: 20),
-              const SizedBox(width: 8),
-              const Text(
-                'Hidratación',
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  color: Colors.black87,
-                ),
-              ),
-              const Spacer(),
-              Text(
-                '${(ml / 1000).toStringAsFixed(ml % 1000 == 0 ? 0 : 1)} L',
-                style: const TextStyle(
-                  fontSize: 12,
-                  color: Colors.black38,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                '$done / $target vasos',
-                style: const TextStyle(
-                  fontSize: 13,
-                  color: _blue,
-                  fontWeight: FontWeight.w700,
+              Icon(PhosphorIconsRegular.drop, color: _blue, size: 20),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Hidratación de hoy',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                    color: dashboardInk,
+                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          // Barra de progreso global que se llena con animación.
-          ClipRRect(
-            borderRadius: BorderRadius.circular(6),
-            child: TweenAnimationBuilder<double>(
-              tween: Tween(begin: 0, end: progress),
-              duration: const Duration(milliseconds: 450),
-              curve: Curves.easeOutCubic,
-              builder: (context, value, _) => LinearProgressIndicator(
-                value: value,
-                minHeight: 6,
-                backgroundColor: const Color(0xFFEAF7FE),
-                valueColor: const AlwaysStoppedAnimation(_blue),
-              ),
+          const SizedBox(height: 8),
+          Text(
+            '$done de $target vasos · $ml ml',
+            style: const TextStyle(
+              fontSize: 13,
+              color: dashboardMuted,
+              fontWeight: FontWeight.w600,
             ),
+          ),
+          const SizedBox(height: 10),
+          DashboardProgress(
+            value: progress,
+            color: _blue,
+            track: const Color(0xFFE8F4FA),
           ),
           const SizedBox(height: 16),
           // Vasos en Wrap: si no caben en la fila, bajan a la siguiente.
           Wrap(
-            spacing: 10,
-            runSpacing: 12,
+            runSpacing: 6,
             alignment: WrapAlignment.center,
             children: List.generate(target, (i) {
               final filled = i < done;
-              return GestureDetector(
-                onTap: () {
+              final nextCount = i + 1 == done ? i : i + 1;
+              return IconButton(
+                tooltip: 'Registrar $nextCount vasos',
+                isSelected: filled,
+                onPressed: () {
                   HapticFeedback.lightImpact();
-                  // Tocar el último vaso lleno lo vacía; si no, llena hasta ahí.
-                  onSetGlasses(i + 1 == done ? i : i + 1);
+                  onSetGlasses(nextCount);
                 },
-                behavior: HitTestBehavior.opaque,
-                child: _WaterGlass(filled: filled),
+                style: IconButton.styleFrom(padding: const EdgeInsets.all(4)),
+                icon: _WaterGlass(filled: filled),
               );
             }),
           ),
@@ -1996,12 +1939,17 @@ class _WaterSection extends StatelessWidget {
                 HapticFeedback.selectionClick();
                 onReset();
               },
-              icon: const Icon(PhosphorIconsRegular.arrowCounterClockwise,
-                  size: 14, color: Colors.black38),
+              icon: const Icon(
+                PhosphorIconsRegular.arrowCounterClockwise,
+                size: 14,
+                color: Colors.black38,
+              ),
               style: TextButton.styleFrom(
                 minimumSize: const Size(88, 40),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
                 foregroundColor: Colors.black38,
               ),
               label: const Text(
@@ -2025,12 +1973,13 @@ class _WaterGlass extends StatelessWidget {
   Widget build(BuildContext context) {
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: filled ? 1 : 0),
-      duration: const Duration(milliseconds: 550),
+      duration: dashboardMotion(context, 360),
       curve: Curves.easeOutCubic,
-      builder: (context, fill, _) => CustomPaint(
-        size: const Size(30, 44),
-        painter: _GlassPainter(fill: fill),
-      ),
+      builder:
+          (context, fill, _) => CustomPaint(
+            size: const Size(30, 44),
+            painter: _GlassPainter(fill: fill),
+          ),
     );
   }
 }
@@ -2261,243 +2210,160 @@ class _MacroChipPlan extends StatelessWidget {
 // ─── Meal Section (plan IA items) ────────────────────────────────────────────
 
 class _MealSection extends StatelessWidget {
-  final String title;
-  final List<Map<String, dynamic>> items;
-  final List<Map<String, dynamic>> allItems;
-  final Set<String> checkedKeys;
-  final void Function(String) onToggle;
-  final String togglingKey;
-  final void Function(int) onSwap;
-
   const _MealSection({
     required this.title,
+    required this.icon,
     required this.items,
-    required this.allItems,
     required this.checkedKeys,
+    required this.pendingKeys,
     required this.onToggle,
-    required this.togglingKey,
     required this.onSwap,
   });
 
+  final String title;
+  final IconData icon;
+  final List<MapEntry<int, Map<String, dynamic>>> items;
+  final Set<_PlanUnit> checkedKeys;
+  final Set<_PlanUnit> pendingKeys;
+  final void Function(_PlanUnit)? onToggle;
+  final void Function(int) onSwap;
+
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          title,
-          style: const TextStyle(
-            fontWeight: FontWeight.bold,
-            fontSize: 14,
-            color: Colors.black87,
+    final rows = <Widget>[];
+    var total = 0;
+    var registered = 0;
+
+    void addFood({
+      required _PlanUnit key,
+      required Map<String, dynamic> food,
+      required String detail,
+      required bool canRegister,
+      VoidCallback? change,
+    }) {
+      final calories = (food['calories'] as num?)?.round() ?? 0;
+      final checked = checkedKeys.contains(key);
+      total++;
+      if (checked) registered++;
+      rows.add(
+        Padding(
+          key: ValueKey(key),
+          padding: const EdgeInsets.only(top: 6),
+          child: NutritionFoodTile(
+            name: food['name'] as String? ?? 'Comida',
+            detail: detail,
+            calories: calories,
+            registered: checked,
+            pending: pendingKeys.contains(key),
+            onToggle: onToggle != null && (canRegister || calories > 0 || checked)
+                ? () => onToggle!(key)
+                : null,
+            onSwap: change,
           ),
-        ),
-        const SizedBox(height: 6),
-        ...items.expand((item) => _itemWidgets(item)),
-        const SizedBox(height: 8),
-      ],
-    );
-  }
-
-  List<Widget> _itemWidgets(Map<String, dynamic> item) {
-    final itemIndex = allItems.indexOf(item);
-    final isSupplement = item['is_supplement'] == true;
-    final components =
-        (item['components'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
-
-    // Receta sola (sin componentes) → una fila checkeable.
-    if (components.isEmpty) {
-      final ingredients =
-          (item['ingredients'] as List?)?.cast<String>() ?? const [];
-      return [
-        _unitTile(
-          unitKey: '$itemIndex:-1',
-          name: item['name'] as String? ?? 'Comida',
-          detail: ingredients.isNotEmpty ? ingredients.join(' · ') : null,
-          kcal: item['calories'] as int? ?? 0,
-          bold: true,
-          onSwap: isSupplement ? null : () => onSwap(itemIndex),
-        ),
-      ];
-    }
-
-    // Combo / suplemento → encabezado + una fila por alimento.
-    return [
-      _blockHeader(
-        item['name'] as String? ?? '',
-        isSupplement: isSupplement,
-        onSwap: isSupplement ? null : () => onSwap(itemIndex),
-      ),
-      ...components.asMap().entries.map((e) {
-        final comp = e.value;
-        final units = comp['units'] as int? ?? 1;
-        final g = comp['grams'];
-        final parts = <String>[];
-        if (units > 1) parts.add('×$units');
-        if (g != null) parts.add('${(g as num).toStringAsFixed(0)}g');
-        return _unitTile(
-          unitKey: '$itemIndex:${e.key}',
-          name: comp['name'] as String? ?? '',
-          detail: parts.join(' · '),
-          kcal: (comp['calories'] as num?)?.round() ?? 0,
-          bold: false,
-        );
-      }),
-      const SizedBox(height: 4),
-    ];
-  }
-
-  Widget _blockHeader(String name,
-      {required bool isSupplement, VoidCallback? onSwap}) {
-    return Padding(
-      padding: const EdgeInsets.only(top: 2, bottom: 4),
-      child: Row(
-        children: [
-          Expanded(
-            child: isSupplement
-                ? Row(
-                    children: const [
-                      Icon(PhosphorIconsRegular.sparkle,
-                          size: 14, color: Color(0xFF00BFFF)),
-                      SizedBox(width: 4),
-                      Flexible(
-                        child: Text(
-                          'Para completar tus macros',
-                          style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: Color(0xFF00BFFF)),
-                        ),
-                      ),
-                    ],
-                  )
-                : Text(
-                    name,
-                    style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.black54),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-          ),
-          if (onSwap != null) _swapButton(onSwap),
-        ],
-      ),
-    );
-  }
-
-  Widget _swapButton(VoidCallback onSwap, {bool compact = false}) {
-    if (compact) {
-      return InkWell(
-        onTap: onSwap,
-        borderRadius: BorderRadius.circular(20),
-        child: Container(
-          padding: const EdgeInsets.all(6),
-          decoration: BoxDecoration(
-            color: const Color(0xFF00BFFF).withValues(alpha: 0.10),
-            shape: BoxShape.circle,
-          ),
-          child: const Icon(Icons.swap_horiz,
-              size: 18, color: Color(0xFF00BFFF)),
         ),
       );
     }
-    return InkWell(
-      onTap: onSwap,
-      borderRadius: BorderRadius.circular(8),
-      child: const Padding(
-        padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.swap_horiz, size: 16, color: Color(0xFF00BFFF)),
-            SizedBox(width: 3),
-            Text('Cambiar',
-                style: TextStyle(
-                    fontSize: 11,
-                    color: Color(0xFF00BFFF),
-                    fontWeight: FontWeight.w600)),
-          ],
-        ),
-      ),
-    );
-  }
 
-  Widget _unitTile({
-    required String unitKey,
-    required String name,
-    String? detail,
-    required int kcal,
-    required bool bold,
-    VoidCallback? onSwap,
-  }) {
-    final isChecked = checkedKeys.contains(unitKey);
-    final isToggling = togglingKey == unitKey;
-    return GestureDetector(
-      onTap: () => onToggle(unitKey),
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 6),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: isChecked ? Colors.green[50] : Colors.grey[100],
-          borderRadius: BorderRadius.circular(12),
-          border:
-              isChecked ? Border.all(color: Colors.green.shade300) : null,
-        ),
-        child: Row(
-          children: [
-            isToggling
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : Icon(
-                    isChecked
-                        ? PhosphorIconsFill.checkCircle
-                        : PhosphorIconsRegular.circle,
-                    color: isChecked ? Colors.green : Colors.grey,
-                    size: 22,
+    for (final entry in items) {
+      final index = entry.key;
+      final item = entry.value;
+      final isSupplement = item['is_supplement'] == true;
+      final components =
+          (item['components'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
+
+      if (components.isEmpty) {
+        final grams = (item['porcion_g'] as num?)?.round() ?? 0;
+        final ingredients =
+            (item['ingredients'] as List?)?.cast<String>() ?? const [];
+        addFood(
+          key: (item: index, component: -1),
+          food: item,
+          canRegister: grams > 0,
+          detail: [
+            if (grams > 0) '$grams g',
+            ...ingredients,
+          ].join(' · '),
+          change: isSupplement ? null : () => onSwap(index),
+        );
+        continue;
+      }
+
+      rows.add(
+        Padding(
+          padding: const EdgeInsets.only(top: 6, left: 2),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  isSupplement
+                      ? 'Para completar tus macros'
+                      : item['name'] as String? ?? '',
+                  style: const TextStyle(
+                    color: dashboardMuted,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
                   ),
-            const SizedBox(width: 10),
-            FoodIcon(foodName: name, size: 30),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    name,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontWeight: bold ? FontWeight.bold : FontWeight.w600,
-                      fontSize: bold ? 14 : 13,
-                      height: 1.15,
-                      decoration:
-                          isChecked ? TextDecoration.lineThrough : null,
-                      color: isChecked ? Colors.black45 : Colors.black87,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    detail != null && detail.isNotEmpty
-                        ? '$kcal kcal · $detail'
-                        : '$kcal kcal',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        color: Colors.black54, fontSize: 11),
-                  ),
-                ],
+                ),
               ),
-            ),
-            if (onSwap != null) ...[
-              const SizedBox(width: 6),
-              _swapButton(onSwap, compact: true),
+              if (!isSupplement)
+                TextButton(
+                  onPressed: pendingKeys.any((key) => key.item == index)
+                      ? null
+                      : () => onSwap(index),
+                  child: const Text('Cambiar'),
+                ),
             ],
-          ],
+          ),
         ),
+      );
+      for (final component in components.asMap().entries) {
+        final food = component.value;
+        final units = food['units'] as int? ?? 1;
+        final grams = (food['grams'] as num?)?.round() ?? 0;
+        addFood(
+          key: (item: index, component: component.key),
+          food: food,
+          canRegister: true,
+          detail: [
+            if (units > 1) '× $units',
+            if (grams > 0) '$grams g',
+          ].join(' · '),
+        );
+      }
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              _MealIcon(icon: icon),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    color: dashboardInk,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 15,
+                  ),
+                ),
+              ),
+              Text(
+                '$registered de $total',
+                semanticsLabel: '$registered de $total registrados',
+                style: const TextStyle(
+                  color: dashboardMuted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          ...rows,
+        ],
       ),
     );
   }
@@ -2699,6 +2565,8 @@ class _ScanResultsSheetState extends State<_ScanResultsSheet> {
     final kcal = (item.kcal * f).round();
     return Row(
       children: [
+        FoodIcon(foodName: item.name, size: 38, subtle: true),
+        const SizedBox(width: 10),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,

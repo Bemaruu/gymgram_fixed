@@ -2,15 +2,19 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../models/food_item.dart';
 import '../../services/food_service.dart';
+import '../../widgets/food_icon.dart';
+import '../shared/daily_dashboard.dart';
 
 class FoodDetailSheet extends StatefulWidget {
   final FoodItem food;
   final String initialMealType;
+  final DateTime? date;
 
   const FoodDetailSheet({
     super.key,
     required this.food,
     this.initialMealType = 'breakfast',
+    this.date,
   });
 
   @override
@@ -18,10 +22,10 @@ class FoodDetailSheet extends StatefulWidget {
 }
 
 class _FoodDetailSheetState extends State<FoodDetailSheet> {
-  static const _kBlue = Color(0xFF5B8DEF);
-  static const _kOrange = Color(0xFFF5A623);
-  static const _kGreen = Color(0xFF7ED321);
-  static const _kPrimary = Color(0xFF00BFFF);
+  static const _kBlue = dashboardBlue;
+  static const _kOrange = Color(0xFF8C4E09);
+  static const _kGreen = Color(0xFF236D48);
+  static const _kPrimary = dashboardBlue;
 
   static const _quickGrams = [100.0, 150.0, 200.0, 250.0];
 
@@ -71,7 +75,7 @@ class _FoodDetailSheetState extends State<FoodDetailSheet> {
     if (serving != null && serving > 0) opts.add(('1 porción', serving));
     final presets = _byMl ? const [200.0, 250.0, 330.0, 500.0] : _quickGrams;
     for (final g in presets) {
-      opts.add(('${g.toStringAsFixed(0)}$_unit', g));
+      if (g != serving) opts.add(('${g.toStringAsFixed(0)} $_unit', g));
     }
     return opts;
   }
@@ -107,6 +111,7 @@ class _FoodDetailSheetState extends State<FoodDetailSheet> {
   }
 
   void _selectQuick(double g) {
+    HapticFeedback.selectionClick();
     setState(() => _grams = g);
     _gramsCtrl.text = g.toStringAsFixed(0);
   }
@@ -119,6 +124,7 @@ class _FoodDetailSheetState extends State<FoodDetailSheet> {
         widget.food,
         _grams,
         _mealType,
+        date: widget.date,
         unitCount: _byUnit ? _units : null,
       );
       if (mounted) Navigator.pop(context, true);
@@ -126,9 +132,9 @@ class _FoodDetailSheetState extends State<FoodDetailSheet> {
       if (!mounted) return;
       setState(() => _saving = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Error al guardar: $e'),
-          backgroundColor: Colors.red,
+        const SnackBar(
+          content: Text('No pudimos guardar el alimento. Intenta otra vez.'),
+          behavior: SnackBarBehavior.floating,
         ),
       );
     }
@@ -173,21 +179,37 @@ class _FoodDetailSheetState extends State<FoodDetailSheet> {
               ),
 
               // Nombre y marca
-              Text(
-                food.name,
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.w800,
-                  color: Colors.black87,
-                ),
+              Row(
+                children: [
+                  FoodIcon(foodName: food.name, size: 56, subtle: true),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          food.name,
+                          style: const TextStyle(
+                            fontSize: 22,
+                            fontWeight: FontWeight.w800,
+                            color: dashboardInk,
+                          ),
+                        ),
+                        if (food.brand != null && food.brand!.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            food.brand!,
+                            style: const TextStyle(
+                              fontSize: 14,
+                              color: dashboardMuted,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
               ),
-              if (food.brand != null && food.brand!.isNotEmpty) ...[
-                const SizedBox(height: 4),
-                Text(
-                  food.brand!,
-                  style: const TextStyle(fontSize: 14, color: Colors.black45),
-                ),
-              ],
               const SizedBox(height: 24),
 
               // Selector de cantidad: unidades (manzanas, piezas, latas, etc.)
@@ -257,27 +279,10 @@ class _FoodDetailSheetState extends State<FoodDetailSheet> {
                           children: _quickOptions().map((opt) {
                             final (label, g) = opt;
                             final selected = _grams == g;
-                            return GestureDetector(
-                              onTap: () => _selectQuick(g),
-                              child: Container(
-                                margin: const EdgeInsets.only(right: 8),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: selected ? _kPrimary : const Color(0xFFF5F5F5),
-                                  borderRadius: BorderRadius.circular(20),
-                                ),
-                                child: Text(
-                                  label,
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: selected ? Colors.white : Colors.black54,
-                                  ),
-                                ),
-                              ),
+                            return _FoodChoiceChip(
+                              label: label,
+                              selected: selected,
+                              onSelected: () => _selectQuick(g),
                             );
                           }).toList(),
                         ),
@@ -300,7 +305,7 @@ class _FoodDetailSheetState extends State<FoodDetailSheet> {
               Container(
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
-                  color: const Color(0xFFF5F5F5),
+                  color: dashboardBackground,
                   borderRadius: BorderRadius.circular(14),
                 ),
                 child: Column(
@@ -359,37 +364,14 @@ class _FoodDetailSheetState extends State<FoodDetailSheet> {
                   children: _mealTypes.map((entry) {
                     final (type, label, icon) = entry;
                     final selected = _mealType == type;
-                    return GestureDetector(
-                      onTap: () => setState(() => _mealType = type),
-                      child: Container(
-                        margin: const EdgeInsets.only(right: 10),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: selected ? _kPrimary : const Color(0xFFF5F5F5),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(
-                              icon,
-                              size: 16,
-                              color: selected ? Colors.white : Colors.black54,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              label,
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: selected ? Colors.white : Colors.black54,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
+                    return _FoodChoiceChip(
+                      label: label,
+                      icon: icon,
+                      selected: selected,
+                      onSelected: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _mealType = type);
+                      },
                     );
                   }).toList(),
                 ),
@@ -432,6 +414,46 @@ class _FoodDetailSheetState extends State<FoodDetailSheet> {
           ),
         );
       },
+    );
+  }
+}
+
+class _FoodChoiceChip extends StatelessWidget {
+  const _FoodChoiceChip({
+    required this.label,
+    required this.selected,
+    required this.onSelected,
+    this.icon,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onSelected;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = selected ? dashboardBlue : dashboardMuted;
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: ChoiceChip(
+        selected: selected,
+        onSelected: (_) => onSelected(),
+        showCheckmark: false,
+        avatar: icon == null ? null : Icon(icon, size: 17, color: color),
+        label: Text(label),
+        labelStyle: TextStyle(
+          color: color,
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+        ),
+        backgroundColor: dashboardBackground,
+        selectedColor: const Color(0xFFE3F1F8),
+        side: BorderSide(
+          color: selected ? const Color(0xFF95BCCF) : dashboardBorder,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
     );
   }
 }

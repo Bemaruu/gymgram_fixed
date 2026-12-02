@@ -2,12 +2,20 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../models/food_item.dart';
 import '../../services/food_service.dart';
+import '../../widgets/food_icon.dart';
+import '../shared/daily_dashboard.dart';
 import 'food_detail_sheet.dart';
 import 'barcode_scanner_screen.dart';
 
 class FoodSearchScreen extends StatefulWidget {
   final String initialMealType;
-  const FoodSearchScreen({super.key, this.initialMealType = 'breakfast'});
+  final DateTime? date;
+
+  const FoodSearchScreen({
+    super.key,
+    this.initialMealType = 'breakfast',
+    this.date,
+  });
 
   @override
   State<FoodSearchScreen> createState() => _FoodSearchScreenState();
@@ -18,9 +26,9 @@ class _FoodSearchScreenState extends State<FoodSearchScreen> {
   Timer? _debounce;
   String _activeQuery = '';
 
-  static const _kBlue = Color(0xFF00BFFF);
-  static const _kOrange = Color(0xFFF5A623);
-  static const _kGreen = Color(0xFF7ED321);
+  static const _kBlue = dashboardBlue;
+  static const _kOrange = Color(0xFF8C4E09);
+  static const _kGreen = Color(0xFF236D48);
 
   _SearchState _state = _SearchState.idle;
   List<FoodItem> _results = [];
@@ -41,6 +49,7 @@ class _FoodSearchScreenState extends State<FoodSearchScreen> {
   void _onChanged(String value) {
     _debounce?.cancel();
     final q = value.trim();
+    _activeQuery = q;
     if (q.length < 2) {
       setState(() {
         _state = _SearchState.idle;
@@ -48,7 +57,7 @@ class _FoodSearchScreenState extends State<FoodSearchScreen> {
       });
       return;
     }
-    _debounce = Timer(const Duration(milliseconds: 800), () => _search(q));
+    _debounce = Timer(const Duration(milliseconds: 350), () => _search(q));
   }
 
   Future<void> _search(String query) async {
@@ -74,6 +83,7 @@ class _FoodSearchScreenState extends State<FoodSearchScreen> {
       builder: (_) => FoodDetailSheet(
         food: food,
         initialMealType: widget.initialMealType,
+        date: widget.date,
       ),
     );
     if (logged == true && mounted) Navigator.pop(context, true);
@@ -101,7 +111,7 @@ class _FoodSearchScreenState extends State<FoodSearchScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFFF5F5F5),
+      backgroundColor: dashboardBackground,
       appBar: AppBar(
         backgroundColor: Colors.white,
         elevation: 0,
@@ -132,8 +142,8 @@ class _FoodSearchScreenState extends State<FoodSearchScreen> {
               },
             ),
           IconButton(
-            tooltip: 'Escanear codigo de barras',
-            icon: const Icon(Icons.qr_code_scanner, color: Color(0xFF00BFFF), size: 24),
+            tooltip: 'Escanear código de barras',
+            icon: const Icon(Icons.qr_code_scanner, color: dashboardBlue, size: 24),
             onPressed: _openScanner,
           ),
         ],
@@ -306,114 +316,113 @@ class _FoodCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: const Color(0xFFE8E8E8)),
+    final radius = BorderRadius.circular(14);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: Colors.white,
+        shape: RoundedRectangleBorder(
+          borderRadius: radius,
+          side: const BorderSide(color: dashboardBorder),
         ),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                FoodIcon(foodName: food.name, size: 42, subtle: true),
+                const SizedBox(width: 10),
+                Expanded(
+                  flex: 3,
+                  child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Expanded(
-                        child: Text(
-                          food.name,
+                      Text(
+                        food.name,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14,
+                          color: dashboardInk,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (food.brand != null && food.brand!.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          food.brand!,
                           style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 14,
-                            color: Colors.black87,
+                            fontSize: 12,
+                            color: Colors.black45,
                           ),
-                          maxLines: 2,
+                          maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
-                      ),
-                      if (!food.isCustom) ...[
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFF0F0F0),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: const Text(
-                            'OFF',
-                            style: TextStyle(
-                              fontSize: 9,
-                              fontWeight: FontWeight.w700,
-                              color: Colors.black45,
-                            ),
-                          ),
-                        ),
                       ],
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          if (food.proteinPer100g != null)
+                            _MacroChip(
+                              label:
+                                  'P ${food.proteinPer100g!.toStringAsFixed(1)}g',
+                              color: kBlue,
+                            ),
+                          if (food.carbsPer100g != null)
+                            _MacroChip(
+                              label:
+                                  'C ${food.carbsPer100g!.toStringAsFixed(1)}g',
+                              color: kOrange,
+                            ),
+                          if (food.fatPer100g != null)
+                            _MacroChip(
+                              label:
+                                  'G ${food.fatPer100g!.toStringAsFixed(1)}g',
+                              color: kGreen,
+                            ),
+                        ],
+                      ),
                     ],
                   ),
-                  if (food.brand != null && food.brand!.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      food.brand!,
-                      style: const TextStyle(fontSize: 12, color: Colors.black45),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
+                ),
+                const SizedBox(width: 12),
+                Flexible(
+                  flex: 2,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      if (food.proteinPer100g != null)
-                        _MacroChip(
-                          label: 'P ${food.proteinPer100g!.toStringAsFixed(1)}g',
-                          color: kBlue,
+                      Text(
+                        food.kcalPer100g?.toStringAsFixed(0) ?? '—',
+                        style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                          color: dashboardInk,
                         ),
-                      if (food.carbsPer100g != null)
-                        _MacroChip(
-                          label: 'C ${food.carbsPer100g!.toStringAsFixed(1)}g',
-                          color: kOrange,
-                        ),
-                      if (food.fatPer100g != null)
-                        _MacroChip(
-                          label: 'G ${food.fatPer100g!.toStringAsFixed(1)}g',
-                          color: kGreen,
+                      ),
+                      const Text(
+                        'kcal / 100 g',
+                        style: TextStyle(fontSize: 11, color: dashboardMuted),
+                        textAlign: TextAlign.end,
+                      ),
+                      if (food.isUnitBased)
+                        Text(
+                          '1 ${food.unitLabel} · ${food.unitGrams!.toStringAsFixed(0)} g',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: dashboardMuted,
+                          ),
+                          textAlign: TextAlign.end,
                         ),
                     ],
                   ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 12),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(
-                  food.kcalPer100g?.toStringAsFixed(0) ?? '-',
-                  style: const TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    color: Colors.black87,
-                  ),
                 ),
-                Text(
-                  food.isUnitBased
-                      ? 'kcal/100g · 1 ${food.unitLabel}=${food.unitGrams!.toStringAsFixed(0)}g'
-                      : 'kcal/100g',
-                  style: const TextStyle(fontSize: 10, color: Colors.black45),
-                ),
-                const SizedBox(height: 4),
-                const Icon(Icons.chevron_right, color: Colors.black26, size: 20),
               ],
             ),
-          ],
+          ),
         ),
       ),
     );

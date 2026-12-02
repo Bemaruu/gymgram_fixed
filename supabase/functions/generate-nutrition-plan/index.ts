@@ -16,6 +16,7 @@ import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, OpenAIError } from '../_shared/openai.ts';
 import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { planContextKey } from '../_shared/plan-context.ts';
 
 type FoodRow = {
   id: string;
@@ -47,6 +48,9 @@ type DayPlan = {
       protein: number;
       carbs: number;
       fat: number;
+      fiber: number;
+      sodium: number;
+      category: string;
     }>;
   }>;
   daily_totals?: {
@@ -62,6 +66,8 @@ type WeeklyPlan = {
   totals?: { daily_avg: unknown; weekly: unknown };
 };
 
+type StoredWeeklyPlan = WeeklyPlan & { context_key?: string; storage_version?: number };
+
 const MEAL_LABELS: Record<string, string> = {
   breakfast: 'Desayuno',
   lunch: 'Almuerzo',
@@ -72,13 +78,235 @@ const MEAL_LABELS: Record<string, string> = {
 };
 
 function mealsByCount(n: number): string[] {
-  if (n <= 3) return ['breakfast', 'lunch', 'dinner'];
+  if (n === 2) return ['lunch', 'dinner'];
+  if (n === 3) return ['breakfast', 'lunch', 'dinner'];
   if (n === 4) return ['breakfast', 'lunch', 'snack', 'dinner'];
   if (n === 5) return ['breakfast', 'snack', 'lunch', 'snack', 'dinner'];
   return ['breakfast', 'snack', 'lunch', 'snack', 'dinner', 'snack'];
 }
 
+function normalizeFoodName(name: string): string {
+  return name.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim();
+}
+
+// Las preparaciones mixtas no indican todos sus ingredientes en el catálogo.
+// En dietas vegetales se usan sólo alimentos simples identificables por nombre.
+function isPlainVegetarianFood(name: string, vegan: boolean): boolean {
+  const plants = /^(?:arroz(?: blanco| integral)?|avena(?: integral| en hojuelas)?|lenteja[s]?|garbanzo[s]?|poroto[s]?(?: negro[s]?| blanco[s]?)?|frijol(?:es)?|quinoa|tofu(?: firme)?|choclo|papa[s]?|camote|zapallo|zanahoria|tomate|lechuga|brocoli|espinaca|pepino|palta|platano|manzana|pera|naranja|kiwi|fresa[s]?|frutilla[s]?|arandano[s]?|nuez|nueces|almendra[s]?|aceite de oliva)(?: (?:cocid[oa]s?|crud[oa]s?|fresc[oa]s?|al natural|sin sal))*$/;
+  const dairyAndEggs = /^(?:huevo[s]?(?: de gallina)?(?: cocid[oa]s?| dur[oa]s?)?|leche(?: de vaca)?(?: entera| semidescremada| descremada)?|yogur(?:t)? natural(?: sin azucar)?)$/;
+  return plants.test(name) || (!vegan && dairyAndEggs.test(name));
+}
+
+type Targets = {
+  kcal: number; protein: number; carbs: number; fat: number;
+  fiber: number; sodium: number; safeMode: boolean;
+};
+
+function readSavedWeek(plan: StoredWeeklyPlan | undefined, contextKey: string) {
+  if (plan?.context_key !== contextKey || plan.storage_version !== 1 ||
+      !Array.isArray(plan.week) ||
+      plan.week.length !== 7) return null;
+  const { context_key: _contextKey, storage_version: _storageVersion, ...weekPlan } = plan;
+  return weekPlan;
+}
+
+function validateWeek(
+  plan: WeeklyPlan,
+  meals: string[],
+  catalog: Map<string, FoodRow>,
+  target: Targets,
+): { week?: DayPlan[]; issues: string[]; retryPortions?: boolean } {
+  if (!Array.isArray(plan?.week) || plan.week.length !== 7 ||
+      new Set(plan.week.map((day) => day?.day)).size !== 7 ||
+      plan.week.some((day) => !Number.isInteger(day?.day) || day.day < 1 || day.day > 7)) {
+    return { issues: ['entrega los días 1 a 7, sin repetir'] };
+  }
+  const week: DayPlan[] = [];
+  const issues: string[] = [];
+  for (const day of [...plan.week].sort((a, b) => a.day - b.day)) {
+    if (!Array.isArray(day.meals) || day.meals.map((meal) => meal?.meal_type).sort().join(',') !==
+        [...meals].sort().join(',')) {
+      return { issues: [`día ${day.day}: comidas incorrectas o faltantes`] };
+    }
+    const totals = { kcal: 0, protein: 0, carbs: 0, fat: 0, fiber: 0, sodium: 0 };
+    const cleanMeals: DayPlan['meals'] = [];
+    for (const meal of day.meals) {
+      if (!Array.isArray(meal.foods) || meal.foods.length < 1 || meal.foods.length > 4) {
+        return { issues: [`día ${day.day}: cada comida debe tener 1 a 4 alimentos`] };
+      }
+      const foods: DayPlan['meals'][number]['foods'] = [];
+      const seen = new Set<string>();
+      const isMain = meal.meal_type === 'lunch' || meal.meal_type === 'dinner';
+      let hasMain = false;
+      for (const food of meal.foods) {
+        const key = typeof food?.name === 'string' ? normalizeFoodName(food.name) : '';
+        const item = catalog.get(key);
+        const g = food?.grams;
+        if (!item || !Number.isFinite(g) || g < 1 || g > 600 || seen.has(key)) {
+          return { issues: [`día ${day.day}: alimento fuera del catálogo, duplicado o porción inválida`] };
+        }
+        seen.add(key);
+        if (isMain && item.category === 'Frutas') {
+          return { issues: [`día ${day.day}: la fruta corresponde a desayuno o snack`] };
+        }
+        hasMain ||= ['Preparaciones', 'Proteinas', 'Legumbres', 'Lacteos'].includes(item.category);
+        const factor = g / 100;
+        const nutrients = {
+          kcal: item.kcal_per_100g * factor, protein: item.protein_per_100g * factor,
+          carbs: item.carbs_per_100g * factor, fat: item.fat_per_100g * factor,
+          fiber: item.fiber_per_100g * factor, sodium: item.sodium_mg_per_100g! * factor,
+        };
+        for (const key of Object.keys(totals) as Array<keyof typeof totals>) totals[key] += nutrients[key];
+        foods.push({ name: item.name, grams: g, category: item.category, ...nutrients });
+      }
+      if (isMain && !hasMain) return { issues: [`día ${day.day}: falta un plato principal`] };
+      cleanMeals.push({ meal_type: meal.meal_type, foods });
+    }
+    if (totals.kcal < target.kcal * (target.safeMode ? 1 : 0.85) ||
+        totals.kcal > target.kcal * 1.15) {
+      issues.push(`día ${day.day}: ${Math.round(totals.kcal)} kcal frente a ${target.kcal}`);
+    }
+    if (totals.sodium > target.sodium) {
+      issues.push(`día ${day.day}: sodio ${Math.round(totals.sodium)} mg sobre el límite ${target.sodium}`);
+    }
+    if (totals.protein < target.protein * 0.9) {
+      issues.push(`día ${day.day}: proteína ${Math.round(totals.protein)} g frente a ${target.protein}`);
+    }
+    week.push({ day: day.day, meals: cleanMeals, daily_totals: totals });
+  }
+  const avg = (key: 'kcal' | 'fiber' | 'carbs' | 'fat') =>
+    week.reduce((sum, day) => sum + (day.daily_totals![key] ?? 0), 0) / 7;
+  if (Math.abs(avg('kcal') / target.kcal - 1) > 0.10) issues.push('ajusta el promedio semanal de kcal');
+  if (avg('fiber') < target.fiber * 0.8) issues.push(`sube la fibra promedio hacia ${target.fiber} g`);
+  for (const key of ['carbs', 'fat'] as const) {
+    if (Math.abs(avg(key) / target[key] - 1) > 0.20) issues.push(`ajusta el promedio de ${key} a ${target[key]} g`);
+  }
+  return issues.length ? { issues, retryPortions: true } : { week, issues };
+}
+
+function balancePortions(
+  plan: WeeklyPlan,
+  catalog: Map<string, FoodRow>,
+  target: Targets,
+): WeeklyPlan {
+  const goal = [1, 1, 1, 1, 0.9, 0.94];
+  const weights = [4, 2, 1, 1, 0.6, 4];
+  const portionPenalty = 0.00000012;
+  const week = plan.week.map((day) => {
+    const items = day.meals.flatMap((meal) => meal.foods).map((food) => {
+      const row = catalog.get(normalizeFoodName(food.name))!;
+      return {
+        food,
+        grams: food.grams,
+        lower: Math.max(1, Math.min(food.grams, Math.round(food.grams * 0.4))),
+        upper: Math.min(600, Math.max(food.grams * 2, row.serving_grams ?? 0)),
+        perGram: [
+          row.kcal_per_100g / target.kcal,
+          row.protein_per_100g / target.protein,
+          row.carbs_per_100g / target.carbs,
+          row.fat_per_100g / target.fat,
+          row.fiber_per_100g / target.fiber,
+          row.sodium_mg_per_100g! / target.sodium,
+        ].map((amount) => amount / 100),
+      };
+    });
+    const totals = goal.map((_, i) =>
+      items.reduce((sum, item) => sum + item.grams * item.perGram[i], 0));
+
+    // Adjust one portion at a time while keeping the foods and serving bounds.
+    for (let pass = 0; pass < 90; pass++) {
+      for (const item of items) {
+        let slope = portionPenalty * (item.grams - item.food.grams);
+        let curvature = portionPenalty;
+        for (let i = 0; i < goal.length; i++) {
+          const difference = totals[i] - goal[i];
+          if ((i === 4 && difference > 0) || (i === 5 && difference < 0)) continue;
+          const amount = item.perGram[i];
+          slope += weights[i] * difference * amount;
+          curvature += weights[i] * amount * amount;
+        }
+        const grams = Math.max(item.lower, Math.min(item.upper, item.grams - slope / curvature));
+        const change = grams - item.grams;
+        item.grams = grams;
+        for (let i = 0; i < totals.length; i++) totals[i] += change * item.perGram[i];
+      }
+    }
+    const portions = new Map(items.map((item) => [item.food, Math.round(item.grams)]));
+    return {
+      ...day,
+      meals: day.meals.map((meal) => ({
+        ...meal,
+        foods: meal.foods.map((food) => ({ ...food, grams: portions.get(food)! })),
+      })),
+    };
+  });
+  return { ...plan, week };
+}
+
+function catalogWeeklyPlan(
+  mealTypes: string[],
+  catalog: Map<string, FoodRow>,
+  targets: Targets,
+  isHomePopular: (food: FoodRow) => boolean,
+): WeeklyPlan | null {
+  const foods = [...catalog.values()].filter((food) => food.sodium_mg_per_100g! <= 160)
+    .sort((a, b) => Number(isHomePopular(b)) - Number(isHomePopular(a)) || a.name.localeCompare(b.name));
+  const oats = foods.filter((food) => food.category === 'Cereales' &&
+    /\bavena\b/.test(normalizeFoodName(food.name)));
+  const starch = foods.filter((food) => ['Cereales', 'Legumbres', 'Verduras'].includes(food.category) &&
+    food.carbs_per_100g >= 12 && /\bcocid[oa]s?\b/.test(normalizeFoodName(food.name)));
+  const mains = foods.filter((food) => ['Proteinas', 'Legumbres'].includes(food.category) &&
+    food.protein_per_100g >= 16 && food.fat_per_100g <= 18 &&
+    !/\b(crud[oa]s?|harina)\b/.test(normalizeFoodName(food.name)));
+  const vegetables = foods.filter((food) => food.category === 'Verduras' &&
+    food.carbs_per_100g < 12 && food.fat_per_100g < 6 && food.fiber_per_100g >= 2);
+  const fruit = foods.filter((food) => food.category === 'Frutas' &&
+    food.carbs_per_100g >= 8 && food.fat_per_100g <= 4);
+  const fats = foods.filter((food) => ['Grasas', 'Verduras'].includes(food.category) &&
+    food.fat_per_100g >= 12 &&
+    /\b(aceite de oliva|almendras?|avellanas?|castanas?|palta|aguacate)\b/.test(normalizeFoodName(food.name)));
+  const dairy = foods.filter((food) => food.category === 'Lacteos' &&
+    food.protein_per_100g >= 3 &&
+    /\b(natural|leche descremada|yogur griego)\b/.test(normalizeFoodName(food.name)));
+  if ([oats, starch, mains, vegetables, fruit, fats, dairy].some((pool) => !pool.length)) return null;
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const week = Array.from({ length: 7 }, (_, day) => ({
+      day: day + 1,
+      meals: mealTypes.map((meal_type, slot) => {
+        const seed = 3 * attempt + day + 2 * slot;
+        const pick = (pool: FoodRow[], offset: number, grams: number) => ({
+          name: pool[(seed + offset) % pool.length].name, grams,
+        } as DayPlan['meals'][number]['foods'][number]);
+        const main = meal_type === 'lunch' || meal_type === 'dinner';
+        const foods = main
+          ? [pick(mains, 1, 195), pick(starch, 2, 240), pick(vegetables, 3, 140), pick(fats, 4, 24)]
+          : [pick(dairy, 1, 200), pick(fruit, 2, 150), pick(fats, 3, 28)];
+        if (meal_type === 'breakfast') foods.unshift(pick(oats, 0, 95));
+        return { meal_type, foods };
+      }),
+    }));
+    // The same weekly checks also guard combinations built from the catalog.
+    const validated = validateWeek(balancePortions({ week }, catalog, targets), mealTypes, catalog, targets);
+    if (validated.week) return { week: validated.week };
+  }
+  return null;
+}
+
 serve(async (req) => {
+  let releaseLease: (() => Promise<void>) | undefined;
+  try {
+    return await handleRequest(req, (release) => { releaseLease = release; });
+  } finally {
+    try {
+      await releaseLease?.();
+    } catch {
+      console.warn('Nutrition generation lease cleanup failed');
+    }
+  }
+});
+
+async function handleRequest(req: Request, onLease: (release: () => Promise<void>) => void) {
   const pre = handlePreflight(req);
   if (pre) return pre;
   if (req.method !== 'POST') return errorResponse('Method not allowed', 405);
@@ -95,29 +323,35 @@ serve(async (req) => {
     body = {};
   }
 
-  // Tope duro de costo IA (safety net mensual)
-  try {
-    await enforceMonthlyCap(supabase, user.id, 'generate-nutrition-plan');
-  } catch (e) {
-    if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
-    throw e;
-  }
-
   // 1) profile (incluye flags clinicas para C3)
-  const { data: profile } = await supabase
+  const { data: profile, error: profileError } = await supabase
     .from('profiles')
-    .select('id, fitness_goal, weight, age, gender, eating_disorder_risk, country_code, pregnancy_status, requires_medical_clearance, goal_target_date')
+    .select('id, fitness_goal, weight, age, gender, eating_disorder_risk, country_code, pregnancy_status, requires_medical_clearance, goal_target_date, tz_offset_minutes')
     .eq('id', user.id)
     .maybeSingle();
+  if (profileError) return errorResponse('Could not read profile', 503);
   if (!profile) return errorResponse('Profile not found', 404);
+  if (profile.pregnancy_status === true) {
+    return jsonResponse({ ok: false, code: 'nutrition_review_required' }, 422);
+  }
+
+  // Usa la misma época semanal que Alimentación. Las apps anteriores enviaban
+  // week_index=0 durante el registro.
+  const shifted = new Date(Date.now() + (profile.tz_offset_minutes ?? 0) * 60_000);
+  const localDay = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate());
+  const currentWeek = Math.floor((localDay - Date.UTC(2024, 0, 1)) / 604_800_000);
+  const weekIndex = Number.isInteger(body.week_index) &&
+      Math.abs(body.week_index! - currentWeek) <= 1
+    ? body.week_index!
+    : currentWeek;
 
   // Plazo vencido: si goal_target_date ya pasó, el objetivo entra en
   // mantenimiento automáticamente (coherente con NutritionCalculator del
   // cliente, que ya guarda los targets de mantenimiento en nutrition_goals).
   let goalExpired = false;
   if (profile.goal_target_date) {
-    const target = new Date(`${profile.goal_target_date}T23:59:59Z`);
-    if (!isNaN(target.getTime()) && Date.now() > target.getTime()) {
+    const target = Date.parse(profile.goal_target_date);
+    if (Number.isFinite(target) && localDay > target) {
       profile.fitness_goal = 'maintain';
       goalExpired = true;
     }
@@ -136,14 +370,20 @@ serve(async (req) => {
   }
 
   // 2) nutrition_goals
-  const { data: goals } = await supabase
+  const { data: goals, error: goalsError } = await supabase
     .from('nutrition_goals')
     .select('daily_kcal, protein_g, carbs_g, fat_g, fiber_g, sodium_max_mg, water_target_ml, meals_per_day')
     .eq('user_id', user.id)
     .maybeSingle();
 
+  if (goalsError) return errorResponse('Could not read nutrition goals', 503);
+  if (!goals || [goals.daily_kcal, goals.protein_g, goals.carbs_g, goals.fat_g,
+      goals.fiber_g, goals.sodium_max_mg].some((v) => !Number.isFinite(v) || v <= 0)) {
+    return jsonResponse({ ok: false, code: 'nutrition_goals_required' }, 422);
+  }
+
   // 3) onboarding (food preferences, allergies, disliked, cooking time)
-  const { data: onbRows } = await supabase
+  const { data: onbRows, error: onboardingError } = await supabase
     .from('user_onboarding_data')
     .select(
       'food_preferences, allergies, disliked_foods, cooking_time_preference, meals_per_day, country_code',
@@ -151,6 +391,7 @@ serve(async (req) => {
     .eq('user_id', user.id)
     .order('created_at', { ascending: false })
     .limit(1);
+  if (onboardingError) return errorResponse('Could not read nutrition preferences', 503);
   const onb = onbRows?.[0];
 
   // País del usuario: profile.country_code o el de onboarding, fallback 'CL'.
@@ -161,11 +402,12 @@ serve(async (req) => {
   ).slice(0, 2);
 
   // 4) restricciones explicitas
-  const { data: restrictions } = await supabase
+  const { data: restrictions, error: restrictionsError } = await supabase
     .from('user_dietary_restrictions')
     .select('restriction_type, value')
     .eq('user_id', user.id);
 
+  if (restrictionsError) return errorResponse('Could not read dietary restrictions', 503);
   const allergies = new Set<string>(
     [
       ...((onb?.allergies as string[] | null) ?? []),
@@ -191,11 +433,82 @@ serve(async (req) => {
     ((onb?.disliked_foods as string[] | null) ?? []).map((s) => s.toLowerCase()),
   );
 
+  const hasFoodRestriction = [...allergies, ...intolerances]
+    .some((value) => value.trim() !== '' && value.trim() !== 'none');
+  // El catálogo identifica alimentos por nombre y macros, sin ingredientes
+  // verificados. Un nombre por sí solo no permite validar alérgenos.
+  if (hasFoodRestriction) {
+    return jsonResponse({ ok: false, code: 'nutrition_review_required' }, 422);
+  }
+
+  const kcalTarget = goals.daily_kcal;
+  const pTarget = goals.protein_g;
+  const cTarget = goals.carbs_g;
+  const fTarget = goals.fat_g;
+  const fiberTarget = goals.fiber_g;
+  const sodiumMax = goals.sodium_max_mg;
+  const mealsPerDay = Math.min(6, Math.max(2, goals.meals_per_day ?? onb?.meals_per_day ?? 4));
+  const meals = mealsByCount(mealsPerDay);
+  const targets: Targets = {
+    kcal: kcalTarget, protein: pTarget, carbs: cTarget, fat: fTarget,
+    fiber: fiberTarget, sodium: sodiumMax, safeMode: eatingDisorderSafeMode,
+  };
+  const contextKey = await planContextKey('nutrition-v2', [
+    profile.fitness_goal, profile.weight, profile.age, profile.gender,
+    profile.requires_medical_clearance === true, countryCode,
+    onb?.cooking_time_preference, mealsPerDay, targets, goalExpired,
+    [...preferences].sort(), [...disliked].sort(),
+  ]);
+  const loadSavedPlan = () => supabase
+    .from('nutrition_plans')
+    .select('plan_json, updated_at')
+    .eq('user_id', user.id)
+    .eq('week_index', weekIndex)
+    .maybeSingle();
+  const { data: beforeClaim, error: cacheError } = await loadSavedPlan();
+  if (cacheError) return errorResponse('Could not read saved nutrition plan', 503);
+  const savedWeek = readSavedWeek(beforeClaim?.plan_json, contextKey);
+  if (savedWeek) {
+    return jsonResponse({
+      ok: true, validated: true, week_index: weekIndex,
+      plan_revision: beforeClaim.updated_at, plan: savedWeek, cached: true,
+    });
+  }
+
+  const token = crypto.randomUUID();
+  const { data: acquired, error: leaseError } = await supabase.rpc('claim_nutrition_generation', {
+    p_user_id: user.id, p_week_index: weekIndex, p_token: token,
+  });
+  if (leaseError) return errorResponse('Could not reserve nutrition generation', 503);
+  if (acquired !== true) {
+    return jsonResponse({ ok: false, code: 'nutrition_plan_in_progress' }, 409);
+  }
+  onLease(async () => {
+    const { error } = await supabase.from('nutrition_generation_leases').delete()
+      .eq('user_id', user.id).eq('week_index', weekIndex).eq('token', token);
+    if (error) console.warn('Nutrition generation lease cleanup failed');
+  });
+
+  // A worker may have saved this week between the initial read and our claim.
+  const { data: cached, error: rereadError } = await loadSavedPlan();
+  if (rereadError) return errorResponse('Could not read saved nutrition plan', 503);
+  const latestWeek = readSavedWeek(cached?.plan_json, contextKey);
+  if (latestWeek) {
+    return jsonResponse({
+      ok: true, validated: true, week_index: weekIndex,
+      plan_revision: cached.updated_at, plan: latestWeek, cached: true,
+    });
+  }
+
+  const prefList = [...preferences];
+  const isVegan = prefList.some((p) => ['vegan', 'vegana'].includes(p));
+  const isVegetarian = isVegan || prefList.some((p) => ['vegetarian', 'vegetariana'].includes(p));
+
   // 5) Catalog: filtrar por país, micros completos y exclusiones.
   //    A1: NO usar .limit(350) ciego (perdia ~58% del catalogo de forma
   //    sesgada alfabetico). Traer TODO el catalogo plan-IA del pais para
   //    despues hacer seleccion estratificada por categoria.
-  const { data: foodsRaw } = await supabase
+  const { data: foodsRaw, error: catalogError } = await supabase
     .from('custom_foods')
     .select(
       'id, name, category, serving_grams, kcal_per_100g, protein_per_100g, carbs_per_100g, fat_per_100g, fiber_per_100g, sodium_mg_per_100g, sugar_per_100g, sat_fat_per_100g, country_relevance, popular_in, ai_exclude_from_plan',
@@ -205,15 +518,16 @@ serve(async (req) => {
     .gt('kcal_per_100g', 0)
     .limit(2000);
 
+  if (catalogError) return errorResponse('Could not read food catalog', 503);
   const foods = (foodsRaw ?? []) as FoodRow[];
-  const blacklist = new Set([...allergies, ...intolerances, ...disliked]);
+  const blacklist = [...disliked].map(normalizeFoodName).filter(Boolean);
   const filtered = foods.filter((f) => {
-    if (f.ai_exclude_from_plan === true) return false;
-    const n = f.name.toLowerCase();
-    for (const b of blacklist) {
-      if (b && n.includes(b)) return false;
-    }
-    return true;
+    if (f.ai_exclude_from_plan === true ||
+        [f.kcal_per_100g, f.protein_per_100g, f.carbs_per_100g, f.fat_per_100g,
+          f.fiber_per_100g, f.sodium_mg_per_100g].some((v) => v == null || !Number.isFinite(v) || v < 0)) return false;
+    const name = normalizeFoodName(f.name);
+    if (blacklist.some((value) => name.includes(value))) return false;
+    return !isVegetarian || isPlainVegetarianFood(name, isVegan);
   });
   if (filtered.length === 0) {
     return errorResponse('No foods matched user constraints', 422);
@@ -247,18 +561,6 @@ serve(async (req) => {
   } catch (e) {
     console.error('AVOID_LIST food_logs read failed', e);
   }
-
-  // 6) Targets
-  const kcalTarget = goals?.daily_kcal ?? 2000;
-  const pTarget = goals?.protein_g ?? 120;
-  const cTarget = goals?.carbs_g ?? 220;
-  const fTarget = goals?.fat_g ?? 60;
-  // Fibra (NIH DRI 14 g / 1000 kcal) y sodio máximo (NIH DRI 2300 mg).
-  const fiberTarget = Math.round((14 * kcalTarget) / 1000);
-  const sodiumMax = (goals as { sodium_max_mg?: number } | null)?.sodium_max_mg ?? 2300;
-  const mealsPerDay =
-    goals?.meals_per_day ?? (onb?.meals_per_day as number | undefined) ?? 4;
-  const meals = mealsByCount(mealsPerDay);
 
   // 7) Prompt — SELECCION ESTRATIFICADA POR CATEGORIA (A1)
   //
@@ -326,42 +628,27 @@ serve(async (req) => {
     .filter(Boolean)
     .join('\n\n');
 
-  const prefList = [...preferences];
   const isHomeStyle =
     prefList.includes('omnivore') ||
     prefList.includes('casero') ||
     prefList.length === 0 ||
     prefList.includes('no_preference');
-  const isVegan = prefList.includes('vegan') || prefList.includes('vegana');
-  const isVegetarian =
-    isVegan ||
-    prefList.includes('vegetarian') ||
-    prefList.includes('vegetariana');
   // Peso real para reglas ACSM post-entreno (g/kg). Si no hay peso, usar 70 kg
   // como aproximación; el validador server-side acota cualquier exceso.
   const weightKg = Number(profile.weight ?? 70) || 70;
 
   // C3: flags clinicas para sub-prompts condicionales.
-  const pregnancyStatus = `${profile.pregnancy_status ?? ''}`.toLowerCase();
-  const isPregnant = ['pregnant','embarazada','t1','t2','t3'].some((k) => pregnancyStatus.includes(k));
-  const isPregnantT2T3 = pregnancyStatus.includes('t2') || pregnancyStatus.includes('t3') || pregnancyStatus.includes('third') || pregnancyStatus.includes('second');
   const needsMedicalClearance = profile.requires_medical_clearance === true;
   // sodium_max_mg<=1500 indica perfil HTA en goals. Diabetes hoy no se detecta
   // automaticamente — placeholder para futuro health_conditions.
   const isHypertensionFlag = sodiumMax <= 1500;
+  const canUseCatalogPlan = !needsMedicalClearance && !isHypertensionFlag &&
+    !eatingDisorderSafeMode &&
+    prefList.every((preference) => ['omnivore', 'casero', 'intermittent_fasting'].includes(preference)) &&
+    !['no_time', 'quick_lt_15m'].includes(onb?.cooking_time_preference ?? '');
 
   const clinicalBlock = (() => {
     const parts: string[] = [];
-    if (isPregnant) {
-      const extraKcal = isPregnantT2T3 ? 450 : 340;
-      parts.push(`- EMBARAZO detectado (${pregnancyStatus || 'sin trimestre'}). ACOG 2020 + DRI NIH:
-   - kcal: ${kcalTarget} ya incluye ajuste si esta seteado; si dudas, +${extraKcal} kcal sobre mantenimiento (T${isPregnantT2T3 ? '2/3' : '1'}).
-   - Hierro: prioriza carne roja magra, legumbres con vit C (kiwi/naranja/tomate). Meta 27 mg/dia.
-   - Folato: incluye espinaca, brocoli, legumbres, palta. Meta 600 ug/dia. Senalalo en notes si la comida aporta.
-   - Calcio: 1000 mg/dia (3 lacteos al dia).
-   - EVITAR: pescado alto en mercurio (atun rojo, pez espada), embutidos crudos, quesos no pasteurizados, vino/cerveza/alcohol cero.
-   - Sodio: 1500-2300 mg.`);
-    }
     if (isHypertensionFlag) {
       parts.push(`- HIPERTENSION (sodium_max=${sodiumMax} mg). Patron DASH 2021:
    - Sodio diario estricto <= ${sodiumMax} mg. Sin embutidos, salame, jamon, anchoas, encurtidos.
@@ -369,7 +656,7 @@ serve(async (req) => {
    - Calcio: 3 lacteos descremados/dia. Magnesio: granos integrales, almendras.
    - EVITAR snacks salados, mayonesa industrial, salsas de soja, caldos en cubo.`);
     }
-    if (needsMedicalClearance && !isPregnant && !isHypertensionFlag) {
+    if (needsMedicalClearance && !isHypertensionFlag) {
       parts.push(`- requires_medical_clearance=true. Modo CLINICO conservador:
    - Macros centrados (no extremos), variedad alta, evitar restricciones agresivas.
    - Incluye SIEMPRE el campo "rationale" con justificacion clinica del plato (mas critico que normalmente).
@@ -409,7 +696,7 @@ ${foodList}
 
 REGLAS NUMERADAS (cúmplelas todas, en orden):
 
-1. ESTRUCTURA: genera 7 días (day 1 a 7), cada uno con las ${meals.length} comidas indicadas. Cada comida lleva 2 a 4 alimentos.
+1. ESTRUCTURA: genera 7 días (day 1 a 7), cada uno con las ${meals.length} comidas indicadas. Cada comida lleva 1 a 4 alimentos. Cuando un plato principal es un solo ingrediente, incluye un acompañamiento para facilitar el balance.
 
 2. COHERENCIA DE PLATOS (regla crítica — esto es lo que más rompe la calidad):
    a. Si eliges un ítem de la categoría "Preparaciones" en almuerzo o cena, ese ítem ES el plato principal. Acompáñalo SOLO con: una ensalada/verdura (categoría Verduras) o pan (Cereales) o bebida. NUNCA con una fruta suelta.
@@ -437,14 +724,14 @@ REGLAS NUMERADAS (cúmplelas todas, en orden):
    - Desayuno: permite repetir hasta 4/7 días, pero rota al menos 2 variantes.
 
 5. BALANCE DIARIO:
-   - kcal diarias: cada día dentro de ±12% del target. Promedio semanal dentro de ±5%.
+   - kcal diarias: cada día dentro de ±12% del target. Promedio semanal dentro de ±5%. Si faltan kcal, completa con ingredientes del catálogo bajos en sodio.
    - Proteína: cada día ≥90% del target. Promedio semanal ≥100%.
    - Carbos y grasas: promedio semanal dentro de ±15%.
 
 6. DISTRIBUCIÓN PROTEÍNA POR COMIDA:
    - Comidas principales (desayuno/almuerzo/cena): 25-40 g de proteína.
    - Snacks/pre/post: 8-20 g.
-   - Nunca >50 g en una sola comida.
+   - Reparte la meta de proteína entre las comidas disponibles; con 2 comidas reparte la meta entre ambas.
 
 7. TIMING NUTRICIONAL (ACSM Position Stand 2017 — Thomas, Erdman, Burke):
    - Si la comida es "pre_workout": ≥ ${Math.round(weightKg * 1.0)} g de carbohidratos (≈1 g/kg), proteína baja-moderada 10-20 g, GRASA total < 10 g (vacía gástrico rápido). Evita fibra alta y comidas pesadas.
@@ -453,7 +740,7 @@ REGLAS NUMERADAS (cúmplelas todas, en orden):
 
 8. NUTRIENTES PROTECTORES (usa los valores F y Na del catálogo para calcular):
    - Fibra promedio semanal ≥ ${fiberTarget} g/día. Items con F alta = legumbres, avena, fruta entera, verduras, integrales.
-   - Sodio promedio diario ≤ ${sodiumMax} mg. Items con Na alta (Na>500 mg/100g) NO uses más de 2 por día.
+   - Sodio de CADA día ≤ ${sodiumMax} mg. Items con Na alta (Na>500 mg/100g) NO uses más de 2 por día.
    - Azúcares libres (dulces/snacks) ≤ 10% kcal/día. Usa fruta entera mejor que jugos.
    - Grasa saturada ≤ 10% kcal/día. Limita mantequilla, embutidos, helados.
    ${isVegan ? '- DIETA VEGANA: marca "vegan_warning":"B12 suplementación obligatoria + cuida hierro/zinc/omega-3 (AND 2016 Melina/Craig/Levin)" en meta_warnings.' : ''}
@@ -489,247 +776,143 @@ FORMATO JSON EXACTO:
   ]
 }`;
 
-  let plan: WeeklyPlan;
-  try {
-    plan = await chatJson<WeeklyPlan>({
-      model: 'gpt-4o-mini',
-      temperature: 0.7,
-      // El modelo entrega reasoning + rationale + name/grams; el servidor calcula
-      // macros y totales (lo mas caro en tokens). Output ~1/2 del original con la
-      // calidad de planificacion intacta → bajo el timeout del gateway.
-      maxTokens: 5000,
-      messages: [
-        { role: 'system', content: system },
-        {
-          role: 'user',
-          content: `Genera mi plan semanal completo (7 días), ${meals.length} comidas por día. Recuerda: variedad real entre días, NO repitas el mismo plato más de lo permitido. Devuelve solo el JSON.`,
-        },
-      ],
-    });
-  } catch (e) {
-    const err = e as OpenAIError;
-    console.error('OpenAI error', err);
-    return errorResponse(`AI error: ${err.message}`, err.status ?? 500);
+  let plan: WeeklyPlan | undefined;
+  let cleanWeek: DayPlan[] | undefined;
+  let issues: string[] = [];
+  const foodByName = new Map(filtered.map((item) => [normalizeFoodName(item.name), item]));
+  // Plans from older releases can be kept if they pass the current rules.
+  const storedPlan = cached?.plan_json as StoredWeeklyPlan | undefined;
+  const legacyPlan = storedPlan?.context_key == null ||
+      (storedPlan.context_key === contextKey && storedPlan.storage_version !== 1)
+    ? storedPlan : undefined;
+  if (legacyPlan) {
+    cleanWeek = validateWeek(legacyPlan, meals, foodByName, targets).week;
+    if (cleanWeek) plan = legacyPlan;
   }
+  const reusedLegacyPlan = cleanWeek != null;
+  for (let attempt = 0; !cleanWeek && attempt < 2; attempt++) {
+    try {
+      await enforceMonthlyCap(supabase, user.id, 'generate-nutrition-plan');
+      plan = await chatJson<WeeklyPlan>({
+        model: 'gpt-4o-mini',
+        temperature: 0.4,
+        maxTokens: 6500,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: 'Genera los 7 días completos. Revisa las sumas de cada día antes de responder.' +
+            (issues.length ? ' Corrige los errores de validación anteriores: ' + issues.join('; ') : '') },
+        ],
+      });
+    } catch (error) {
+      if (error instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+      console.error('Nutrition generation failed', (error as OpenAIError).status);
+      return errorResponse('Nutrition generation temporarily unavailable', 502);
+    }
 
-  // 8) Validaciones post-respuesta
-
-  // 1. Estructura: 7 dias
-  if (!plan.week || plan.week.length !== 7) {
-    return errorResponse('AI returned invalid week structure', 502);
-  }
-
-  // 2. Validar nombres por dia (filtrar alimentos que no esten en catalogo)
-  //    El modelo solo entrega {name, grams}; los macros se calculan abajo.
-  const validNames = new Set(filtered.map((f) => f.name.toLowerCase()));
-  const cleanWeek: DayPlan[] = plan.week.map((d) => ({
-    day: d.day,
-    meals: (d.meals ?? []).map((m) => ({
-      meal_type: m.meal_type,
-      rationale: m.rationale, // B4: preservar rationale del modelo
-      foods: (m.foods ?? [])
-        .filter((f) => validNames.has((f.name ?? '').toLowerCase()))
-        .map((f) => ({
-          name: f.name,
-          grams: f.grams,
-          kcal: 0,
-          protein: 0,
-          carbs: 0,
-          fat: 0,
-        })),
-    })),
-  }));
-
-  // 2b. Detectar comidas principales (lunch/dinner) con combos incoherentes
-  //     (fruta sola como plato, o sin proteína/preparación). Si una cena/almuerzo
-  //     SOLO trae frutas, se descarta su contenido para que la UI muestre vacío
-  //     en vez de "Tofu firme + Melón" o "Taco de pollo + Durazno".
-  const catByName = new Map<string, string>();
-  for (const f of filtered) catByName.set(f.name.toLowerCase(), f.category);
-  const isMainMeal = (mt: string) => mt === 'lunch' || mt === 'dinner';
-  let incoherentMains = 0;
-  for (const d of cleanWeek) {
-    for (const m of d.meals) {
-      if (!isMainMeal(m.meal_type) || m.foods.length === 0) continue;
-      const cats = m.foods.map((f) => catByName.get(f.name.toLowerCase()) ?? '');
-      const hasMain =
-        cats.includes('Preparaciones') ||
-        cats.includes('Proteinas') ||
-        cats.includes('Legumbres');
-      const onlyFruitsAndDrinks = cats.every(
-        (c) => c === 'Frutas' || c === 'Bebidas',
-      );
-      if (!hasMain || onlyFruitsAndDrinks) {
-        incoherentMains++;
-        m.foods = m.foods.filter((f) => {
-          const c = catByName.get(f.name.toLowerCase());
-          return c !== 'Frutas';
-        });
+    let validated = validateWeek(plan, meals, foodByName, targets);
+    if (!validated.week && validated.retryPortions) {
+      validated = validateWeek(balancePortions(plan, foodByName, targets), meals, foodByName, targets);
+    }
+    if (validated.week) {
+      cleanWeek = validated.week;
+      break;
+    }
+    if (attempt === 0 && canUseCatalogPlan) {
+      const catalogPlan = catalogWeeklyPlan(meals, foodByName, targets, isHomePopular);
+      if (catalogPlan) {
+        plan = catalogPlan;
+        cleanWeek = catalogPlan.week;
+        break;
       }
     }
+    issues = validated.issues;
+  }
+  if (!plan || !cleanWeek) {
+    console.warn('Nutrition plan rejected', issues);
+    return jsonResponse({ ok: false, code: 'nutrition_plan_invalid' }, 422);
   }
 
-  // 3. Si algun dia quedo con <50% de comidas con alimentos validos, fallar
-  const dayValidity = cleanWeek.map((d) =>
-    d.meals.filter((m) => m.foods.length > 0).length / Math.max(1, d.meals.length),
-  );
-  if (dayValidity.some((v) => v < 0.5)) {
-    return errorResponse('AI produced too many invalid foods', 502);
-  }
-
-  // 4. Recalcular totales server-side INCLUYENDO fibra y sodio reales del
-  //    catalogo (A3). No confiamos en el modelo: usamos los macros nativos
-  //    del item × proporcion de grams del plan.
-  const foodByName = new Map<string, FoodRow>();
-  for (const f of filtered) foodByName.set(f.name.toLowerCase(), f);
-
-  // Macros por alimento desde el catalogo (el modelo solo entrega name+grams).
-  // Mas preciso que pedirselos al modelo y ademas recorta la salida = sin timeout.
-  for (const d of cleanWeek) {
-    for (const m of d.meals) {
-      for (const f of m.foods) {
-        const meta = foodByName.get((f.name ?? '').toLowerCase());
-        const factor = (f.grams ?? 0) / 100;
-        f.kcal = meta ? Math.round((meta.kcal_per_100g ?? 0) * factor) : 0;
-        f.protein = meta ? Math.round((meta.protein_per_100g ?? 0) * factor) : 0;
-        f.carbs = meta ? Math.round((meta.carbs_per_100g ?? 0) * factor) : 0;
-        f.fat = meta ? Math.round((meta.fat_per_100g ?? 0) * factor) : 0;
-      }
-    }
-  }
-
-  const dailyTotals = cleanWeek.map((d) => {
-    let kcal = 0, protein = 0, carbs = 0, fat = 0, fiber = 0, sodium = 0;
-    let caseroMainCount = 0;
-    let mainsTotal = 0;
-    for (const m of d.meals) {
-      const isMain = m.meal_type === 'lunch' || m.meal_type === 'dinner';
-      if (isMain && m.foods.length > 0) mainsTotal++;
-      for (const f of m.foods) {
-        kcal += f.kcal ?? 0;
-        protein += f.protein ?? 0;
-        carbs += f.carbs ?? 0;
-        fat += f.fat ?? 0;
-        const meta = foodByName.get((f.name ?? '').toLowerCase());
-        if (meta) {
-          const factor = (f.grams ?? 0) / 100;
-          fiber += (meta.fiber_per_100g ?? 0) * factor;
-          sodium += (meta.sodium_mg_per_100g ?? 0) * factor;
-          // [CASERO] en plato principal? cuenta para metricas adherencia
-          if (isMain && Array.isArray(meta.popular_in) &&
-              meta.popular_in.some((c) => c.toUpperCase() === countryCode) &&
-              (meta.category === 'Preparaciones' || meta.category === 'Proteinas')) {
-            caseroMainCount++;
-          }
-        }
-      }
-    }
-    return {
-      kcal: Math.round(kcal),
-      protein: Math.round(protein),
-      carbs: Math.round(carbs),
-      fat: Math.round(fat),
-      fiber: Math.round(fiber),
-      sodium: Math.round(sodium),
-      _caseroMainCount: caseroMainCount,
-      _mainsTotal: mainsTotal,
-    };
-  });
-
-  const cleanWeekWithTotals = cleanWeek.map((d, i) => ({
-    ...d,
-    daily_totals: {
-      kcal: dailyTotals[i].kcal,
-      protein: dailyTotals[i].protein,
-      carbs: dailyTotals[i].carbs,
-      fat: dailyTotals[i].fat,
-      fiber: dailyTotals[i].fiber,
-      sodium: dailyTotals[i].sodium,
-    },
-  }));
-
-  const avgKcal = Math.round(dailyTotals.reduce((s, t) => s + t.kcal, 0) / 7);
-  const avgProtein = Math.round(dailyTotals.reduce((s, t) => s + t.protein, 0) / 7);
-  const avgCarbs = Math.round(dailyTotals.reduce((s, t) => s + t.carbs, 0) / 7);
-  const avgFat = Math.round(dailyTotals.reduce((s, t) => s + t.fat, 0) / 7);
-  const avgFiber = Math.round(dailyTotals.reduce((s, t) => s + t.fiber, 0) / 7);
-  const avgSodium = Math.round(dailyTotals.reduce((s, t) => s + t.sodium, 0) / 7);
-  const totalCaseroMains = dailyTotals.reduce((s, t) => s + t._caseroMainCount, 0);
-  const totalMains = dailyTotals.reduce((s, t) => s + t._mainsTotal, 0);
-  const caseroAdherence = totalMains > 0 ? totalCaseroMains / totalMains : 0;
-
-  // 5. Quality flags (A3): convertir reglas decorativas en reglas auditadas
-  const kcalDelta = Math.abs(avgKcal - kcalTarget) / kcalTarget;
-  const fiberRatio = fiberTarget > 0 ? avgFiber / fiberTarget : 1;
-  const sodiumRatio = sodiumMax > 0 ? avgSodium / sodiumMax : 0;
-  const lowQuality =
-    kcalDelta > 0.15 ||
-    fiberRatio < 0.80 ||
-    sodiumRatio > 1.10 ||
-    (isHomeStyle && caseroAdherence < 0.50);
+  const dailyTotals = cleanWeek.map((d) => d.daily_totals!);
+  const average = (key: keyof NonNullable<DayPlan['daily_totals']>) =>
+    Math.round(dailyTotals.reduce((sum, day) => sum + (day[key] ?? 0), 0) / 7);
+  const avgKcal = average('kcal');
+  const avgProtein = average('protein');
+  const avgCarbs = average('carbs');
+  const avgFat = average('fat');
+  const avgFiber = average('fiber');
+  const avgSodium = average('sodium');
+  const mainMeals = cleanWeek.flatMap((d) => d.meals)
+    .filter((m) => m.meal_type === 'lunch' || m.meal_type === 'dinner');
+  const caseroMains = mainMeals.filter((meal) => meal.foods.some((f) => {
+    const row = foodByName.get(normalizeFoodName(f.name))!;
+    return isHomePopular(row) && ['Preparaciones', 'Proteinas', 'Legumbres'].includes(row.category);
+  })).length;
   const qualityFlags = {
-    kcal_delta_pct: Math.round(kcalDelta * 100),
-    fiber_ratio_pct: Math.round(fiberRatio * 100),
-    sodium_ratio_pct: Math.round(sodiumRatio * 100),
-    casero_adherence_pct: Math.round(caseroAdherence * 100),
+    kcal_delta_pct: Math.round(Math.abs(avgKcal - kcalTarget) / kcalTarget * 100),
+    fiber_ratio_pct: Math.round(avgFiber / fiberTarget * 100),
+    sodium_ratio_pct: Math.round(avgSodium / sodiumMax * 100),
+    casero_adherence_pct: Math.round(caseroMains / mainMeals.length * 100),
   };
 
-  // 6. Contar repeticiones por meal_type (info opcional, no rechaza)
-  const repCount: Record<string, Record<string, number>> = {};
-  for (const d of cleanWeekWithTotals) {
-    for (const m of d.meals) {
-      repCount[m.meal_type] = repCount[m.meal_type] ?? {};
-      for (const f of m.foods) {
-        const k = f.name.toLowerCase();
-        repCount[m.meal_type][k] = (repCount[m.meal_type][k] ?? 0) + 1;
-      }
-    }
-  }
-  const lowVariety = Object.values(repCount).some((mealMap) =>
-    Object.values(mealMap).some((c) => c > 4),
-  );
-
   // 7. Persistir en nutrition_plans (cache semanal)
-  const weekIndex =
-    body.week_index ?? Math.floor(Date.now() / (7 * 24 * 60 * 60 * 1000));
   const dailyAvg = {
     kcal: avgKcal, protein: avgProtein, carbs: avgCarbs, fat: avgFat,
     fiber: avgFiber, sodium: avgSodium,
   };
-  try {
-    await supabase.from('nutrition_plans').upsert(
-      {
-        user_id: user.id,
-        week_index: weekIndex,
-        plan_json: {
-          reasoning: plan.reasoning ?? null,
-          meta_warnings: plan.meta_warnings ?? null,
-          quality_flags: qualityFlags,
-          week: cleanWeekWithTotals,
-        },
-        daily_avg: dailyAvg,
-        weekly_totals: {
-          kcal: avgKcal * 7, protein: avgProtein * 7,
-          carbs: avgCarbs * 7, fat: avgFat * 7,
-        },
-        meals_per_day: mealsPerDay,
-        catalog_size: filtered.length,
-        eating_disorder_safe_mode: eatingDisorderSafeMode,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'user_id,week_index' },
-    );
-  } catch (e) {
-    console.error('nutrition_plans upsert failed', e);
+  const row = {
+    plan_json: {
+      reasoning: plan.reasoning ?? null,
+      meta_warnings: plan.meta_warnings ?? null,
+      quality_flags: qualityFlags,
+      context_key: contextKey,
+      storage_version: 1,
+      week: cleanWeek,
+    },
+    daily_avg: dailyAvg,
+    weekly_totals: {
+      kcal: avgKcal * 7, protein: avgProtein * 7,
+      carbs: avgCarbs * 7, fat: avgFat * 7,
+    },
+    meals_per_day: mealsPerDay,
+    catalog_size: filtered.length,
+    eating_disorder_safe_mode: eatingDisorderSafeMode,
+    updated_at: new Date().toISOString(),
+  };
+  // Keep the first saved plan if another request won the same week.
+  const table = supabase.from('nutrition_plans');
+  const write = cached
+    ? table.update(row).eq('user_id', user.id).eq('week_index', weekIndex)
+      .eq('updated_at', cached.updated_at)
+    : table.upsert({ ...row, user_id: user.id, week_index: weekIndex },
+      { onConflict: 'user_id,week_index', ignoreDuplicates: true });
+  const { data: saved, error: saveError } = await write.select('updated_at').maybeSingle();
+  if (saveError) {
+    console.error('nutrition_plans save failed', saveError.code);
+    return errorResponse('Could not save nutrition plan', 503);
+  }
+  if (!saved) {
+    const { data: winner, error: readError } = await loadSavedPlan();
+    if (readError) return errorResponse('Could not read saved nutrition plan', 503);
+    const winnerPlan = readSavedWeek(winner?.plan_json, contextKey);
+    if (winnerPlan) {
+      return jsonResponse({
+        ok: true, validated: true, week_index: weekIndex,
+        plan_revision: winner.updated_at, plan: winnerPlan, cached: true,
+      });
+    }
+    return jsonResponse({ ok: false, code: 'nutrition_context_changed' }, 409);
   }
 
   return jsonResponse({
     ok: true,
+    validated: true,
+    cached: reusedLegacyPlan,
     week_index: weekIndex,
+    plan_revision: saved.updated_at,
     plan: {
       reasoning: plan.reasoning ?? null,
       meta_warnings: plan.meta_warnings ?? null,
-      week: cleanWeekWithTotals,
+      week: cleanWeek,
     },
     totals: {
       daily_avg: dailyAvg,
@@ -742,9 +925,7 @@ FORMATO JSON EXACTO:
     catalog_size: filtered.length,
     eating_disorder_safe_mode: eatingDisorderSafeMode,
     goal_expired: goalExpired,
-    low_variety: lowVariety,
-    low_quality: lowQuality || incoherentMains > 2,
-    incoherent_mains: incoherentMains,
+    low_quality: false,
     country_code: countryCode,
     fiber_target: fiberTarget,
     sodium_max_mg: sodiumMax,
@@ -753,4 +934,4 @@ FORMATO JSON EXACTO:
     favorites_used: favoriteList,
     avoid_used: avoidList,
   });
-});
+}

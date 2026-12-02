@@ -202,7 +202,7 @@ class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
       }
       final uid = SupabaseService.instance.client.auth.currentUser?.id ?? '';
       final taken = await SupabaseService.instance.client
-          .from('profiles')
+          .from('public_profiles')
           .select('id')
           .eq('username', newUsername)
           .neq('id', uid)
