@@ -66,20 +66,19 @@ class _WeeklyCheckinSheetState extends State<WeeklyCheckinSheet> {
     if (text.isEmpty || _submitting) return;
     setState(() => _submitting = true);
     HapticFeedback.lightImpact();
-    final ok = await WeeklyCheckinService.instance.submitCheckin(text);
+    final reply = await WeeklyCheckinService.instance.submitCheckin(text);
     if (!mounted) return;
-    if (!ok) {
+    if (reply == null) {
       setState(() => _submitting = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No se pudo enviar. Intenta de nuevo.')),
+        const SnackBar(content: Text('No se pudo obtener la respuesta. Puedes reintentar.')),
       );
       return;
     }
+    final messenger = ScaffoldMessenger.of(context);
     Navigator.pop(context);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Tu reporte mensual lo tendra en cuenta.'),
-      ),
+    messenger.showSnackBar(
+      SnackBar(content: Text(reply), duration: const Duration(seconds: 9)),
     );
   }
 

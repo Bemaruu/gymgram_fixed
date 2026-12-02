@@ -36,7 +36,7 @@ class ChatService {
     // 2) Otros participantes (uno por chat en 1:1) con su perfil embebido.
     final otherRows = await _client
         .from('chat_participants')
-        .select('chat_id, user_id, profiles(id, username, avatar_url)')
+        .select('chat_id, user_id, profiles:public_profiles(id, username, avatar_url)')
         .inFilter('chat_id', chatIds)
         .neq('user_id', uid);
 

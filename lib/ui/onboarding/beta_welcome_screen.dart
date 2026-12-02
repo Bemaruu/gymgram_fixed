@@ -9,8 +9,10 @@ import '../../widgets/medal_share_card.dart';
 /// MIENTRAS la app esté en beta cerrada: true.
 /// Al abrir la app al público general: cambiar a false (o pasar
 /// --dart-define=BETA_WELCOME=false) y la bienvenida dejará de mostrarse.
-const bool kBetaWelcomeEnabled =
-    bool.fromEnvironment('BETA_WELCOME', defaultValue: true);
+const bool kBetaWelcomeEnabled = bool.fromEnvironment(
+  'BETA_WELCOME',
+  defaultValue: true,
+);
 
 /// Pantalla de bienvenida para los usuarios de la beta cerrada.
 /// 3 páginas: bienvenida → resumen de funcionalidades → medalla Pionero
@@ -53,6 +55,10 @@ class _BetaWelcomeScreenState extends State<BetaWelcomeScreen> {
 
   void _next() {
     if (_page < 2) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _pageController.jumpToPage(_page + 1);
+        return;
+      }
       _pageController.nextPage(
         duration: const Duration(milliseconds: 380),
         curve: Curves.easeOutCubic,
@@ -93,109 +99,123 @@ class _BetaWelcomeScreenState extends State<BetaWelcomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF060B14),
-      body: Stack(
-        children: [
-          // Fondo con halo superior dorado/celeste
-          const _BackdropGlow(),
-
-          SafeArea(
-            child: Column(
-              children: [
-                // Skip
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: Scaffold(
+        backgroundColor: const Color(0xFF060B14),
+        body: SafeArea(
+          child: Column(
+            children: [
+              if (_page < 2)
                 Align(
                   alignment: Alignment.topRight,
-                  child: AnimatedOpacity(
-                    opacity: _page < 2 ? 1 : 0,
-                    duration: const Duration(milliseconds: 200),
-                    child: TextButton(
-                      onPressed: _page < 2 ? _finish : null,
-                      child: const Text(
-                        'Saltar',
-                        style: TextStyle(color: Colors.white38, fontSize: 14),
-                      ),
+                  child: TextButton(
+                    onPressed: _finish,
+                    child: const Text(
+                      'Saltar',
+                      style: TextStyle(color: Colors.white70, fontSize: 14),
                     ),
                   ),
                 ),
 
-                Expanded(
-                  child: PageView(
-                    controller: _pageController,
-                    onPageChanged: (i) => setState(() => _page = i),
-                    children: [
-                      const _WelcomePage(),
-                      const _FeaturesPage(),
-                      _MedalPage(
+              Expanded(
+                child: PageView(
+                  controller: _pageController,
+                  onPageChanged: (i) => setState(() => _page = i),
+                  children: [
+                    const _ScrollablePage(child: _WelcomePage()),
+                    const _ScrollablePage(child: _FeaturesPage()),
+                    _ScrollablePage(
+                      child: _MedalPage(
                         cardKey: _cardKey,
                         pionero: _pionero,
                         gold: _gold,
                       ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 8),
+
+              // Dots
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: List.generate(3, (i) {
+                  final active = i == _page;
+                  return AnimatedContainer(
+                    duration: const Duration(milliseconds: 250),
+                    margin: const EdgeInsets.symmetric(horizontal: 4),
+                    width: active ? 22 : 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      color: active ? _gold : Colors.white24,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  );
+                }),
+              ),
+              const SizedBox(height: 20),
+
+              // CTAs
+              Padding(
+                padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
+                child: Column(
+                  children: [
+                    if (_page == 2) ...[
+                      _ShareButton(loading: _sharing, onPressed: _shareMedal),
+                      const SizedBox(height: 12),
                     ],
-                  ),
-                ),
-
-                // Dots
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: List.generate(3, (i) {
-                    final active = i == _page;
-                    return AnimatedContainer(
-                      duration: const Duration(milliseconds: 250),
-                      margin: const EdgeInsets.symmetric(horizontal: 4),
-                      width: active ? 22 : 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        color: active ? _gold : Colors.white24,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    );
-                  }),
-                ),
-                const SizedBox(height: 20),
-
-                // CTAs
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
-                  child: Column(
-                    children: [
-                      if (_page == 2) ...[
-                        _ShareButton(
-                          loading: _sharing,
-                          onPressed: _shareMedal,
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                      SizedBox(
-                        width: double.infinity,
-                        child: ElevatedButton(
-                          onPressed: _next,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: AppColors.primary,
-                            padding: const EdgeInsets.symmetric(vertical: 16),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            elevation: 4,
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton(
+                        onPressed: _next,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.primary,
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
                           ),
-                          child: Text(
-                            _page == 2 ? 'Empezar a entrenar' : 'Continuar',
-                            style: const TextStyle(
-                              color: Colors.black,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 16,
-                            ),
+                          elevation: 0,
+                        ),
+                        child: Text(
+                          _page == 2 ? 'Empezar a entrenar' : 'Continuar',
+                          style: const TextStyle(
+                            color: Colors.black,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 16,
                           ),
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ScrollablePage extends StatelessWidget {
+  const _ScrollablePage({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder:
+          (context, constraints) => SingleChildScrollView(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: child,
+              ),
             ),
           ),
-        ],
-      ),
     );
   }
 }
@@ -213,14 +233,14 @@ class _WelcomePage extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           ClipRRect(
-            borderRadius: BorderRadius.circular(24),
-            child: Image.asset(
-              'assets/images/logo.png',
-              width: 96,
-              height: 96,
-              fit: BoxFit.cover,
-            ),
-          )
+                borderRadius: BorderRadius.circular(24),
+                child: Image.asset(
+                  'assets/images/logo.png',
+                  width: 96,
+                  height: 96,
+                  fit: BoxFit.cover,
+                ),
+              )
               .animate()
               .fadeIn(duration: 500.ms)
               .slideY(begin: -0.15, curve: Curves.easeOutCubic),
@@ -240,11 +260,7 @@ class _WelcomePage extends StatelessWidget {
             'Eres de los primeros en construir esto con nosotros. '
             'Tu feedback define el futuro de la app. 💪',
             textAlign: TextAlign.center,
-            style: TextStyle(
-              color: Colors.white70,
-              fontSize: 15,
-              height: 1.55,
-            ),
+            style: TextStyle(color: Colors.white70, fontSize: 15, height: 1.55),
           ).animate(delay: 300.ms).fadeIn(duration: 500.ms),
         ],
       ),
@@ -305,11 +321,11 @@ class _FeaturesPage extends StatelessWidget {
           ...List.generate(_features.length, (i) {
             final f = _features[i];
             return _FeatureRow(
-              icon: f.icon,
-              color: f.color,
-              title: f.title,
-              sub: f.sub,
-            )
+                  icon: f.icon,
+                  color: f.color,
+                  title: f.title,
+                  sub: f.sub,
+                )
                 .animate(delay: (120 * i).ms)
                 .fadeIn(duration: 450.ms)
                 .slideX(begin: 0.12, curve: Curves.easeOutCubic);
@@ -402,7 +418,7 @@ class _MedalPage extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           const Text(
-            'Tienes una medalla\nexclusiva',
+            'Tienes una medalla exclusiva',
             textAlign: TextAlign.center,
             style: TextStyle(
               color: Colors.white,
@@ -411,22 +427,19 @@ class _MedalPage extends StatelessWidget {
               height: 1.15,
             ),
           ).animate().fadeIn(duration: 450.ms),
-          const SizedBox(height: 22),
+          const SizedBox(height: 14),
 
           // Tarjeta compartible (lo que se ve = lo que se comparte)
           RepaintBoundary(
             key: cardKey,
             child: _PioneroCard(pionero: pionero, gold: gold),
-          )
-              .animate()
-              .fadeIn(delay: 150.ms, duration: 500.ms)
-              .scale(begin: const Offset(0.9, 0.9), curve: Curves.easeOutBack),
+          ).animate().fadeIn(delay: 150.ms, duration: 350.ms),
 
           const SizedBox(height: 18),
           const Text(
             'Esta medalla no se podrá obtener nunca más.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white38, fontSize: 12),
+            style: TextStyle(color: Colors.white60, fontSize: 12),
           ),
         ],
       ),
@@ -444,22 +457,11 @@ class _PioneroCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.fromLTRB(28, 26, 28, 22),
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(28),
-        gradient: const LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [Color(0xFF12203A), Color(0xFF0A1424)],
-        ),
-        border: Border.all(color: gold.withValues(alpha: 0.45), width: 1.5),
-        boxShadow: [
-          BoxShadow(
-            color: gold.withValues(alpha: 0.18),
-            blurRadius: 40,
-            spreadRadius: 2,
-          ),
-        ],
+        color: const Color(0xFF111C30),
+        border: Border.all(color: const Color(0xFF344256)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -489,33 +491,18 @@ class _PioneroCard extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 12),
 
-          // Medalla con halo
-          Container(
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              boxShadow: [
-                BoxShadow(
-                  color: gold.withValues(alpha: 0.35),
-                  blurRadius: 36,
-                  spreadRadius: 4,
-                ),
-              ],
-            ),
-            child: Image.asset(
-              'assets/medals/beta_exclusiva.png',
-              width: 150,
-              height: 150,
-              fit: BoxFit.contain,
-              errorBuilder: (_, __, ___) => Icon(
-                Icons.workspace_premium,
-                size: 120,
-                color: gold,
-              ),
-            ),
+          Image.asset(
+            'assets/medals/beta_exclusiva.png',
+            width: 132,
+            height: 132,
+            fit: BoxFit.contain,
+            errorBuilder:
+                (_, __, ___) =>
+                    Icon(Icons.workspace_premium, size: 108, color: gold),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
 
           // Chip exclusiva
           Container(
@@ -527,6 +514,7 @@ class _PioneroCard extends StatelessWidget {
             ),
             child: Text(
               '👑 EXCLUSIVA DE LA BETA',
+              textAlign: TextAlign.center,
               style: TextStyle(
                 color: gold,
                 fontSize: 11,
@@ -564,7 +552,7 @@ class _PioneroCard extends StatelessWidget {
           const SizedBox(height: 8),
 
           const Text(
-            'Otorgada a quienes se unieron durante\nla beta cerrada de GymGram.',
+            'Otorgada a quienes se unieron durante la beta cerrada de GymGram.',
             textAlign: TextAlign.center,
             style: TextStyle(
               color: Colors.white60,
@@ -604,16 +592,17 @@ class _ShareButton extends StatelessWidget {
       width: double.infinity,
       child: OutlinedButton.icon(
         onPressed: loading ? null : onPressed,
-        icon: loading
-            ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: Colors.white70,
-                ),
-              )
-            : const Icon(Icons.ios_share, size: 18, color: Colors.white),
+        icon:
+            loading
+                ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white70,
+                  ),
+                )
+                : const Icon(Icons.ios_share, size: 18, color: Colors.white),
         label: Text(
           loading ? 'Generando…' : 'Compartir mi medalla',
           style: const TextStyle(
@@ -627,28 +616,6 @@ class _ShareButton extends StatelessWidget {
           side: BorderSide(color: Colors.white.withValues(alpha: 0.25)),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _BackdropGlow extends StatelessWidget {
-  const _BackdropGlow();
-
-  @override
-  Widget build(BuildContext context) {
-    return Positioned.fill(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: RadialGradient(
-            center: const Alignment(0, -0.7),
-            radius: 1.1,
-            colors: [
-              const Color(0xFFFFC53D).withValues(alpha: 0.10),
-              const Color(0xFF060B14).withValues(alpha: 0.0),
-            ],
           ),
         ),
       ),

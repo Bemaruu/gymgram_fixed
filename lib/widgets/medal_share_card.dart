@@ -15,39 +15,22 @@ class MedalShareCard extends StatelessWidget {
   final BadgeModel badge;
   final int? pioneroNumber;
 
-  const MedalShareCard({
-    super.key,
-    required this.badge,
-    this.pioneroNumber,
-  });
+  const MedalShareCard({super.key, required this.badge, this.pioneroNumber});
 
   static const _gold = Color(0xFFFFC53D);
 
   @override
   Widget build(BuildContext context) {
-    final accent =
-        badge.id == 'beta_exclusiva' ? _gold : badge.rank.color;
-    final showPionero =
-        badge.id == 'beta_exclusiva' && pioneroNumber != null;
+    final accent = badge.id == 'beta_exclusiva' ? _gold : badge.rank.color;
+    final showPionero = badge.id == 'beta_exclusiva' && pioneroNumber != null;
 
     return Container(
       width: 320,
       padding: const EdgeInsets.fromLTRB(28, 26, 28, 22),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(28),
-        gradient: const LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [Color(0xFF12203A), Color(0xFF0A1424)],
-        ),
-        border: Border.all(color: accent.withValues(alpha: 0.45), width: 1.5),
-        boxShadow: [
-          BoxShadow(
-            color: accent.withValues(alpha: 0.18),
-            blurRadius: 40,
-            spreadRadius: 2,
-          ),
-        ],
+        color: const Color(0xFF111C30),
+        border: Border.all(color: const Color(0xFF344256)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -77,25 +60,13 @@ class MedalShareCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 20),
-          Container(
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              boxShadow: [
-                BoxShadow(
-                  color: accent.withValues(alpha: 0.35),
-                  blurRadius: 36,
-                  spreadRadius: 4,
-                ),
-              ],
-            ),
-            child: Image.asset(
-              badge.imagePath,
-              width: 150,
-              height: 150,
-              fit: BoxFit.contain,
-              errorBuilder: (_, __, ___) =>
-                  Icon(badge.rank.icon, size: 120, color: accent),
-            ),
+          Image.asset(
+            badge.imagePath,
+            width: 150,
+            height: 150,
+            fit: BoxFit.contain,
+            errorBuilder:
+                (_, __, ___) => Icon(badge.rank.icon, size: 120, color: accent),
           ),
           const SizedBox(height: 16),
           Container(
@@ -109,6 +80,7 @@ class MedalShareCard extends StatelessWidget {
               badge.id == 'beta_exclusiva'
                   ? '👑 EXCLUSIVA DE LA BETA'
                   : badge.rank.label.toUpperCase(),
+              textAlign: TextAlign.center,
               style: TextStyle(
                 color: accent,
                 fontSize: 11,

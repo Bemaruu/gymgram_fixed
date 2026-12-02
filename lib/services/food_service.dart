@@ -368,7 +368,7 @@ class FoodService {
     );
     final inserted =
         await _client.from('food_logs').insert(log.toInsertMap()).select().single();
-    await BadgeService.instance.checkAndAwardBadges(uid, 'meal_plan_completed');
+    unawaited(BadgeService.instance.checkAndAwardBadges(uid, 'meal_plan_completed'));
     return FoodLog.fromMap(inserted);
   }
 
@@ -415,7 +415,7 @@ class FoodService {
         .insert(log.toInsertMap())
         .select()
         .single();
-    await BadgeService.instance.checkAndAwardBadges(uid, 'meal_plan_completed');
+    unawaited(BadgeService.instance.checkAndAwardBadges(uid, 'meal_plan_completed'));
     return FoodLog.fromMap(inserted);
   }
 
@@ -455,7 +455,7 @@ class FoodService {
         .insert(log.toInsertMap())
         .select()
         .single();
-    await BadgeService.instance.checkAndAwardBadges(uid, 'meal_plan_completed');
+    unawaited(BadgeService.instance.checkAndAwardBadges(uid, 'meal_plan_completed'));
     return FoodLog.fromMap(inserted);
   }
 
@@ -479,8 +479,7 @@ class FoodService {
     await _client.from('food_logs').delete().eq('id', logId).eq('user_id', uid);
   }
 
-  Future<Map<String, double>> getDailyTotals(DateTime date) async {
-    final logs = await getDailyLog(date);
+  static Map<String, double> totalsForLogs(Iterable<FoodLog> logs) {
     double kcal = 0, protein = 0, carbs = 0, fat = 0;
     for (final log in logs) {
       kcal += log.kcalTotal ?? 0;

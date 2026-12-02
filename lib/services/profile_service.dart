@@ -19,8 +19,8 @@ class ProfileService {
 
   Future<Map<String, dynamic>?> getProfileByUsername(String username) async {
     return await _client
-        .from('profiles')
-        .select()
+        .from('public_profiles')
+        .select('id, username, full_name, avatar_url, bio, is_official')
         .eq('username', username)
         .maybeSingle();
   }

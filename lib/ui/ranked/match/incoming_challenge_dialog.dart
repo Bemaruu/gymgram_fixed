@@ -85,13 +85,6 @@ class _IncomingChallengeDialogState extends State<_IncomingChallengeDialog> {
           color: AppColors.darkSurfaceCard,
           borderRadius: BorderRadius.circular(20),
           border: Border.all(color: AppColors.accentOrange.withValues(alpha: 0.4)),
-          boxShadow: [
-            BoxShadow(
-              color: AppColors.accentOrange.withValues(alpha: 0.18),
-              blurRadius: 22,
-              spreadRadius: -4,
-            ),
-          ],
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,

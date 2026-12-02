@@ -61,13 +61,6 @@ class MatchChallengeBannerState extends State<MatchChallengeBanner> {
             borderRadius: BorderRadius.circular(12),
             border: Border.all(
                 color: AppColors.accentOrange.withValues(alpha: 0.55), width: 1),
-            boxShadow: [
-              BoxShadow(
-                color: AppColors.accentOrange.withValues(alpha: 0.18),
-                blurRadius: 16,
-                spreadRadius: -4,
-              ),
-            ],
           ),
           child: Row(
             children: [

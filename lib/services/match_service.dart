@@ -327,7 +327,7 @@ class MatchService {
     final result = <String, MatchPlayer>{};
     try {
       final profileRows = await _client
-          .from('profiles')
+          .from('public_profiles')
           .select('id, username, full_name, avatar_url')
           .inFilter('id', ids);
       final rankedRows = await _client

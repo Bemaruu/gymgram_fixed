@@ -431,18 +431,13 @@ class _MatchScreenState extends State<MatchScreen> {
               Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  ShaderMask(
-                    shaderCallback: (rect) => const LinearGradient(
-                      colors: [AppColors.primary, AppColors.accentOrange],
-                    ).createShader(rect),
-                    child: Text(
-                      'VS',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: compact ? 24 : 28,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 1,
-                      ),
+                  Text(
+                    'VS',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: compact ? 24 : 28,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 1,
                     ),
                   ),
                   Text('Mejor de 5',
@@ -476,7 +471,7 @@ class _MatchScreenState extends State<MatchScreen> {
     );
   }
 
-  Widget _playerColumn(MatchPlayer p, Color glow,
+  Widget _playerColumn(MatchPlayer p, Color accent,
       {required bool isMe,
       required double emblemSize,
       required double avatarR,
@@ -510,7 +505,7 @@ class _MatchScreenState extends State<MatchScreen> {
             child: Text(
               isMe ? 'Tú' : '@${p.username}',
               style: TextStyle(
-                color: glow,
+                color: accent,
                 fontSize: compact ? 12 : 13,
                 fontWeight: FontWeight.w800,
               ),
@@ -552,12 +547,6 @@ class _MatchScreenState extends State<MatchScreen> {
                   color: filled ? color : Colors.white24,
                   width: 1,
                 ),
-                boxShadow: filled
-                    ? [
-                        BoxShadow(
-                            color: color.withValues(alpha: 0.4), blurRadius: 8)
-                      ]
-                    : null,
               ),
             );
           }),
@@ -818,7 +807,9 @@ class _MatchScreenState extends State<MatchScreen> {
       transitionDuration: const Duration(milliseconds: 250),
       pageBuilder: (ctx, _, __) {
         Future<void>.delayed(const Duration(milliseconds: 1900), () {
-          if (Navigator.of(ctx).canPop()) Navigator.of(ctx).pop();
+          if (!ctx.mounted) return;
+          final navigator = Navigator.of(ctx);
+          if (navigator.canPop()) navigator.pop();
         });
         return Center(
           child: Padding(
@@ -884,9 +875,6 @@ class _MatchScreenState extends State<MatchScreen> {
             color: winner ? color : AppColors.darkBorder,
             width: winner ? 2 : 1,
           ),
-          boxShadow: winner
-              ? [BoxShadow(color: color.withValues(alpha: 0.4), blurRadius: 16)]
-              : null,
         ),
         child: Column(
           children: [

@@ -180,7 +180,7 @@ class _SeasonRecapScreenState extends State<SeasonRecapScreen> {
           end: Alignment.bottomCenter,
           colors: [
             AppColors.darkSurface,
-            color.withValues(alpha: 0.55),
+            color.withValues(alpha: 0.30),
             color.withValues(alpha: 0.18),
             AppColors.darkSurface,
           ],
@@ -545,20 +545,8 @@ class _SeasonRecapScreenState extends State<SeasonRecapScreen> {
       height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        gradient: RadialGradient(
-          colors: [
-            color.withValues(alpha: 0.45),
-            color.withValues(alpha: 0.15),
-            Colors.transparent,
-          ],
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: color.withValues(alpha: 0.55),
-            blurRadius: 40,
-            spreadRadius: 6,
-          ),
-        ],
+        color: AppColors.darkSurfaceElevated,
+        border: Border.all(color: color.withValues(alpha: 0.4)),
       ),
       child: Center(
         child: Icon(_iconForTier(tier), color: color, size: size * 0.55),
@@ -645,130 +633,64 @@ class _RecapStat {
   _RecapStat(this.value, this.suffix, this.label, this.icon);
 }
 
-/// Tarjeta climax del recap: fondo gradiente cónico animado + arquetipo.
-class _IdentityClimaxCard extends StatefulWidget {
-  final String archetype;
-  final String description;
-  final Color color;
+/// Tarjeta que presenta el arquetipo de la temporada.
+class _IdentityClimaxCard extends StatelessWidget {
   const _IdentityClimaxCard({
     required this.archetype,
     required this.description,
     required this.color,
   });
 
-  @override
-  State<_IdentityClimaxCard> createState() => _IdentityClimaxCardState();
-}
-
-class _IdentityClimaxCardState extends State<_IdentityClimaxCard>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _spin;
-
-  @override
-  void initState() {
-    super.initState();
-    _spin = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 8000),
-    )..repeat();
-  }
-
-  @override
-  void dispose() {
-    _spin.dispose();
-    super.dispose();
-  }
+  final String archetype;
+  final String description;
+  final Color color;
 
   @override
   Widget build(BuildContext context) {
-    final color = widget.color;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(28),
-      child: AnimatedBuilder(
-        animation: _spin,
-        builder: (_, child) {
-          return CustomPaint(
-            painter: _ConicGradientPainter(
-              color: color,
-              phase: _spin.value,
+    return Container(
+      decoration: BoxDecoration(
+        color: AppColors.darkSurface,
+        borderRadius: BorderRadius.circular(28),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      width: double.infinity,
+      padding: const EdgeInsets.all(48),
+      child: Column(
+        children: [
+          const Text(
+            'TU ARQUETIPO',
+            style: TextStyle(
+              color: Colors.white70,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 8,
+              fontSize: 24,
             ),
-            child: child,
-          );
-        },
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(48),
-          child: Column(
-            children: [
-              const Text(
-                'TU ARQUETIPO',
-                style: TextStyle(
-                  color: Colors.white70,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 8,
-                  fontSize: 24,
-                ),
-              ),
-              const SizedBox(height: 18),
-              Text(
-                widget.archetype,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w900,
-                  fontSize: 64,
-                  fontStyle: FontStyle.italic,
-                  shadows: [
-                    Shadow(color: color, blurRadius: 32),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                widget.description,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w500,
-                  fontSize: 28,
-                ),
-              ),
-            ],
           ),
-        ),
+          const SizedBox(height: 18),
+          Text(
+            archetype,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.w900,
+              fontSize: 64,
+              fontStyle: FontStyle.italic,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            description,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.w500,
+              fontSize: 28,
+            ),
+          ),
+        ],
       ),
     );
   }
-}
-
-class _ConicGradientPainter extends CustomPainter {
-  final Color color;
-  final double phase;
-  _ConicGradientPainter({required this.color, required this.phase});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final rect = Offset.zero & size;
-    final base = Paint()..color = AppColors.darkSurface;
-    canvas.drawRect(rect, base);
-    final sweep = Paint()
-      ..shader = SweepGradient(
-        startAngle: 0,
-        endAngle: 6.283185307179586,
-        transform: GradientRotation(phase * 6.283185307179586),
-        colors: [
-          color.withValues(alpha: 0.55),
-          color.withValues(alpha: 0.12),
-          color.withValues(alpha: 0.55),
-        ],
-        stops: const [0.0, 0.5, 1.0],
-      ).createShader(rect);
-    canvas.drawRect(rect, sweep);
-  }
-
-  @override
-  bool shouldRepaint(covariant _ConicGradientPainter old) =>
-      old.phase != phase || old.color != color;
 }
 
 /// Contador que anima de 0 a [value] con un retardo inicial opcional.
@@ -1100,20 +1022,8 @@ class _WrappedStoryState extends State<_WrappedStory> {
           height: 160,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            gradient: RadialGradient(
-              colors: [
-                color.withValues(alpha: 0.45),
-                color.withValues(alpha: 0.12),
-                Colors.transparent,
-              ],
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: color.withValues(alpha: 0.55),
-                blurRadius: 36,
-                spreadRadius: 4,
-              ),
-            ],
+            color: AppColors.darkSurfaceElevated,
+            border: Border.all(color: color.withValues(alpha: 0.4)),
           ),
           child: Center(child: Icon(widget.tierIcon, color: color, size: 92)),
         ),
@@ -1142,7 +1052,6 @@ class _WrappedStoryState extends State<_WrappedStory> {
   }
 
   Widget _archetypeSlide() {
-    final color = widget.color;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -1164,7 +1073,6 @@ class _WrappedStoryState extends State<_WrappedStory> {
             fontWeight: FontWeight.w900,
             fontSize: 40,
             fontStyle: FontStyle.italic,
-            shadows: [Shadow(color: color, blurRadius: 28)],
           ),
         ),
         const SizedBox(height: 16),

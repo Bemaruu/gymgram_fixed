@@ -19,6 +19,7 @@ class MainNavigationScreen extends StatefulWidget {
 
 class _MainNavigationScreenState extends State<MainNavigationScreen> {
   int _selectedIndex = 0;
+  final Set<int> _visitedTabs = {0};
   String? _avatarUrl;
   int _routineResetToken = 0;
   int _alimentacionResetToken = 0;
@@ -73,22 +74,27 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
 
   List<Widget> get _screens => [
         RoutineScreen(resetToken: _routineResetToken),
-        const HomeScreen(),
-        AlimentacionScreen(resetToken: _alimentacionResetToken),
-        ProfileScreen(
-          initialUsername: username,
-          initialBio: bio,
-          onAvatarChanged: _onAvatarChanged,
-        ),
+        _visitedTabs.contains(1) ? const HomeScreen() : const SizedBox.shrink(),
+        _visitedTabs.contains(2)
+            ? AlimentacionScreen(resetToken: _alimentacionResetToken)
+            : const SizedBox.shrink(),
+        _visitedTabs.contains(3)
+            ? ProfileScreen(
+                initialUsername: username,
+                initialBio: bio,
+                onAvatarChanged: _onAvatarChanged,
+              )
+            : const SizedBox.shrink(),
       ];
 
   static const _tabNames = ['rutina', 'feed', 'nutricion', 'perfil'];
 
   void _onItemTapped(int index) {
     setState(() {
+      final visited = !_visitedTabs.add(index);
       _selectedIndex = index;
-      if (index == 0) _routineResetToken++;
-      if (index == 2) _alimentacionResetToken++;
+      if (visited && index == 0) _routineResetToken++;
+      if (visited && index == 2) _alimentacionResetToken++;
     });
     AnalyticsService.instance.tabChanged(_tabNames[index]);
   }

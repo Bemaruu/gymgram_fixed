@@ -296,7 +296,7 @@ class PostService {
   Future<List<Map<String, dynamic>>> getComments(String postId) async {
     final result = await _client
         .from('comments')
-        .select('id, content, created_at, profiles(username, avatar_url)')
+        .select('id, content, created_at, profiles:public_profiles(username, avatar_url)')
         .eq('post_id', postId)
         .order('created_at');
     return List<Map<String, dynamic>>.from(result);
