@@ -34,14 +34,16 @@ export async function enforceMonthlyCap(
   start.setUTCDate(1);
   start.setUTCHours(0, 0, 0, 0);
 
-  const { count } = await supabase
+  const { count, error: countError } = await supabase
     .from('ai_usage_events')
     .select('id', { count: 'exact', head: true })
     .eq('user_id', userId)
     .gte('created_at', start.toISOString());
 
-  const used = count ?? 0;
+  if (countError || count == null) throw new Error('Could not verify monthly AI quota');
+  const used = count;
   if (used >= cap) throw new UsageCapError(used, cap);
 
-  await supabase.from('ai_usage_events').insert({ user_id: userId, fn });
+  const { error: insertError } = await supabase.from('ai_usage_events').insert({ user_id: userId, fn });
+  if (insertError) throw new Error('Could not register AI usage');
 }

@@ -22,6 +22,7 @@ class _MonthlyReportScreenState extends State<MonthlyReportScreen> {
   List<Map<String, dynamic>> _reports = [];
   int _selected = 0;
   SubscriptionTier _tier = SubscriptionTier.free;
+  bool _reportUnavailable = false;
 
   static const _months = [
     'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
@@ -39,21 +40,33 @@ class _MonthlyReportScreenState extends State<MonthlyReportScreen> {
     final client = Supabase.instance.client;
     final uid = client.auth.currentUser?.id;
     var reports = <Map<String, dynamic>>[];
+    var unavailable = false;
     if (uid != null) {
       reports = await _fetchAll(uid);
-      // Si no hay ninguno y el usuario paga, intentamos generar el del mes
-      // pasado on-demand una vez (el cron normalmente ya lo hizo el dia 1).
-      if (reports.isEmpty && tier != SubscriptionTier.free) {
+      final now = DateTime.now().toUtc();
+      final previousMonth = DateTime.utc(now.year, now.month - 1, 1)
+          .toIso8601String().substring(0, 10);
+      if (tier != SubscriptionTier.free &&
+          !reports.any((report) => report['month'] == previousMonth)) {
         try {
-          await client.functions.invoke('generate-monthly-report', body: {});
-          reports = await _fetchAll(uid);
-        } catch (_) {}
+          final result = await client.functions.invoke('generate-monthly-report', body: {});
+          final data = result.data;
+          if (data is Map && data['ok'] == true) {
+            reports = await _fetchAll(uid);
+            unavailable = !reports.any((report) => report['month'] == previousMonth);
+          } else {
+            unavailable = data is! Map || data['reason'] != 'insufficient_data';
+          }
+        } catch (_) {
+          unavailable = true;
+        }
       }
     }
     if (!mounted) return;
     setState(() {
       _tier = tier;
       _reports = reports;
+      _reportUnavailable = unavailable;
       _selected = 0;
       _loading = false;
     });
@@ -78,12 +91,6 @@ class _MonthlyReportScreenState extends State<MonthlyReportScreen> {
     final name = _months[d.month - 1];
     final cap = '${name[0].toUpperCase()}${name.substring(1)}';
     return withYear ? '$cap ${d.year}' : cap;
-  }
-
-  String _nextMonthLabel() {
-    final now = DateTime.now();
-    final next = DateTime(now.year, now.month + 1, 1);
-    return _months[next.month - 1];
   }
 
   @override
@@ -113,11 +120,17 @@ class _MonthlyReportScreenState extends State<MonthlyReportScreen> {
     if (_reports.isEmpty) {
       return _emptyState(
         icon: Icons.calendar_month,
-        title: 'Tu reporte estará disponible el 1 de ${_nextMonthLabel()}',
-        subtitle:
-            'Sigue registrando entrenamientos y comidas, y responde el check-in semanal. '
-            'Generamos el reporte cuando hay suficientes datos para que sea útil.',
+        title: _reportUnavailable
+            ? 'No pudimos preparar tu reporte'
+            : 'Aún faltan registros para tu reporte',
+        subtitle: _reportUnavailable
+            ? 'Puedes reintentar la generación del mes anterior.'
+            : 'El reporte se genera con al menos 2 check-ins, 4 entrenamientos o 8 días de comidas registradas durante el mismo mes.',
         accent: true,
+        onRetry: _reportUnavailable ? () {
+          setState(() => _loading = true);
+          _load();
+        } : null,
       );
     }
 
@@ -391,6 +404,7 @@ class _MonthlyReportScreenState extends State<MonthlyReportScreen> {
     required String title,
     required String subtitle,
     bool accent = false,
+    VoidCallback? onRetry,
   }) {
     return Center(
       child: Padding(
@@ -414,6 +428,8 @@ class _MonthlyReportScreenState extends State<MonthlyReportScreen> {
             Text(subtitle,
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white70, fontSize: 12.5)),
+            if (onRetry != null)
+              TextButton(onPressed: onRetry, child: const Text('Reintentar')),
           ],
         ),
       ),

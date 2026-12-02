@@ -2,6 +2,20 @@
 // package to keep cold-start fast in Deno.
 
 const OPENAI_API_KEY = Deno.env.get('OPENAI_API_KEY');
+type ModelClass = 'gpt-4o-mini' | 'gpt-4o';
+
+function modelParameters(modelClass: ModelClass, temperature: number, maxTokens?: number) {
+  const model = (modelClass === 'gpt-4o'
+    ? Deno.env.get('GYMGRAM_OPENAI_DETAIL_MODEL')
+    : Deno.env.get('GYMGRAM_OPENAI_FAST_MODEL'))?.trim() || modelClass;
+  const usesGpt6 = model.startsWith('gpt-6');
+  const supportsNone = /^gpt-6-(?:luna|sol)(?:$|-)/.test(model);
+  return {
+    model,
+    ...(usesGpt6 ? { reasoning_effort: supportsNone ? 'none' : 'low' } : { temperature }),
+    ...(maxTokens ? { max_completion_tokens: maxTokens } : {}),
+  };
+}
 
 export type ChatMessage = {
   role: 'system' | 'user' | 'assistant';
@@ -34,11 +48,9 @@ export async function chat(opts: ChatOptions): Promise<string> {
   }
 
   const body: Record<string, unknown> = {
-    model: opts.model ?? 'gpt-4o-mini',
+    ...modelParameters(opts.model ?? 'gpt-4o-mini', opts.temperature ?? 0.7, opts.maxTokens),
     messages: opts.messages,
-    temperature: opts.temperature ?? 0.7,
   };
-  if (opts.maxTokens) body.max_tokens = opts.maxTokens;
   if (opts.json) body.response_format = { type: 'json_object' };
 
   const res = await fetch('https://api.openai.com/v1/chat/completions', {
@@ -57,7 +69,7 @@ export async function chat(opts: ChatOptions): Promise<string> {
 
   const data = await res.json();
   const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string') {
+  if (typeof content !== 'string' || !content.trim() || data?.choices?.[0]?.finish_reason === 'length') {
     throw new OpenAIError(500, 'OpenAI returned no message content');
   }
   return content;
@@ -92,9 +104,7 @@ export async function visionJson<T>(opts: VisionOptions): Promise<T> {
   }
 
   const body = {
-    model: opts.model ?? 'gpt-4o',
-    temperature: 0,
-    max_tokens: opts.maxTokens ?? 300,
+    ...modelParameters(opts.model ?? 'gpt-4o', 0, opts.maxTokens ?? 300),
     response_format: { type: 'json_object' },
     messages: [
       { role: 'system', content: opts.system },

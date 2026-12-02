@@ -1,4 +1,3 @@
-import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'subscription_service.dart';
@@ -92,76 +91,47 @@ class AITrainerService {
     }
   }
 
-  /// Envia un mensaje al coach IA. Llama a la edge function `ai-trainer-chat`
-  /// que (a) valida tier/cuota, (b) inserta el msg user, (c) genera la respuesta
-  /// con GPT-4o-mini, (d) inserta la respuesta assistant.
-  ///
-  /// Devuelve null si todo fue bien, o un mensaje de error para mostrar al usuario.
-  /// Si la edge function falla, usa el RPC `insert_ai_message` como fallback
-  /// (valida tier y cuota server-side) y genera una respuesta mock local.
-  Future<String?> sendMessage(String content, {String type = 'chat'}) async {
-    final uid = _uid;
-    if (uid == null) return null;
-
-    if (type == 'chat') {
-      try {
-        final res = await _client.functions.invoke(
-          'ai-trainer-chat',
-          body: {'content': content},
-        );
-        if (res.status == 200) return null;
-        if (kDebugMode) debugPrint('ai-trainer-chat non-200: ${res.status} ${res.data}');
-      } catch (e) {
-        if (kDebugMode) debugPrint('ai-trainer-chat invoke error: $e');
-      }
-    }
-
-    // Fallback: usar RPC server-side que valida tier y cuota antes de insertar.
+  /// Devuelve un error visible o null cuando el coach guardó su respuesta.
+  Future<String?> sendMessage(String content) async {
+    if (_uid == null) return 'Inicia sesión para hablar con el coach.';
     try {
-      await _client.rpc('insert_ai_message', params: {
-        'p_content': content,
-        'p_message_type': type,
-      });
-    } catch (e) {
-      if (kDebugMode) debugPrint('AITrainerService.sendMessage rpc error: $e');
-      final msg = e.toString();
-      if (msg.contains('Premium required')) {
-        return 'Necesitas Premium para chatear con el coach.';
+      final result = await _client.functions.invoke(
+        'ai-trainer-chat',
+        body: {'content': content},
+      );
+      final data = result.data;
+      if (result.status == 200 && data is Map &&
+          data['ok'] == true && data['assistant_message'] is String &&
+          (data['assistant_message'] as String).trim().isNotEmpty) {
+        return null;
       }
-      if (msg.contains('Daily limit reached')) {
-        return 'Llegaste al limite diario de mensajes.';
-      }
-      return 'El coach no esta disponible ahora, intenta mas tarde.';
+      return _sendError(result.status);
+    } on FunctionException catch (error) {
+      return _sendError(error.status);
+    } catch (_) {
+      return _sendError(0);
     }
-
-    final config = await getConfig() ?? AITrainerConfig.defaults();
-    final mock = getMockResponse(content, type, tone: config.tone);
-    try {
-      await _client.from('ai_trainer_messages').insert({
-        'user_id': uid,
-        'role': 'assistant',
-        'content': mock,
-        'message_type': type,
-      });
-    } catch (e) {
-      // RLS bloquea insert role='assistant' desde cliente. Si la edge function
-      // esta funcionando, este branch nunca se ejecuta.
-      if (kDebugMode) debugPrint('AITrainerService mock assistant insert blocked: $e');
-    }
-    return null;
   }
+
+  String _sendError(int status) => switch (status) {
+        401 => 'Inicia sesión para hablar con el coach.',
+        403 => 'Necesitas Premium para chatear con el coach.',
+        429 => 'Alcanzaste el límite del coach. Intenta más tarde.',
+        _ => 'El coach no pudo responder. Revisa el chat o intenta más tarde.',
+      };
 
   Future<int> dailyMessagesUsed() async {
     final uid = _uid;
     if (uid == null) return 0;
-    final now = DateTime.now();
-    final startOfDay = DateTime(now.year, now.month, now.day).toUtc();
+    final now = DateTime.now().toUtc();
+    final startOfDay = DateTime.utc(now.year, now.month, now.day);
     try {
       final rows = await _client
           .from('ai_trainer_messages')
           .select('id')
           .eq('user_id', uid)
           .eq('role', 'user')
+          .eq('message_type', 'chat')
           .gte('created_at', startOfDay.toIso8601String());
       return (rows as List).length;
     } catch (_) {
@@ -175,80 +145,4 @@ class AITrainerService {
     final used = await dailyMessagesUsed();
     return used < dailyMessageLimit;
   }
-
-  /// Respuesta mockeada por ahora. La edge function `ai-trainer-chat`
-  /// reemplazara este metodo cuando este desplegada.
-  String getMockResponse(String userMessage, String type, {String tone = 'motivador'}) {
-    final rng = Random();
-    final byTone = _mockBank[tone] ?? _mockBank['motivador']!;
-    final pool = byTone[type] ?? byTone['chat']!;
-    return pool[rng.nextInt(pool.length)];
-  }
-
-  static const Map<String, Map<String, List<String>>> _mockBank = {
-    'motivador': {
-      'chat': [
-        'Excelente! Sigamos asi, vas por buen camino. Que es lo que mas te cuesta esta semana?',
-        'Recuerda: la constancia gana siempre. Como va tu energia hoy?',
-        'Me encanta tu compromiso. Que quieres priorizar esta semana?',
-      ],
-      'post_workout': [
-        'Brutal sesion! Que sentiste mas fuerte: piernas, espalda o pecho?',
-        'Buen trabajo. Como esta tu recuperacion? Recuerda hidratarte bien.',
-        'Eso es lo que queremos ver. Manana toca descanso activo o full rest?',
-      ],
-      'weekly_checkin': [
-        'Gracias por contarme. Lo tendre en cuenta para tu reporte mensual.',
-        'Anotado. Sigamos ajustando para que rindas al maximo.',
-      ],
-    },
-    'directo': {
-      'chat': [
-        'Vamos al grano: que necesitas resolver hoy?',
-        'Bien. Que vas a entrenar y a que hora?',
-        'Mantente firme con el plan. Que dudas tienes?',
-      ],
-      'post_workout': [
-        'Listo. Como sentiste la intensidad? Del 1 al 10.',
-        'Buena. Dieta hoy: cumpliste proteina?',
-        'Bien. Manana mismo plan o ajustamos algo?',
-      ],
-      'weekly_checkin': [
-        'Anotado. Lo aplico al reporte.',
-        'Recibido. Seguimos.',
-      ],
-    },
-    'relajado': {
-      'chat': [
-        'Tranquilo, vamos a tu ritmo. Que tal el dia?',
-        'Suena bien. Recuerda que sin estres tambien se progresa.',
-        'Cuentame, sin presion. Como te sientes con el plan?',
-      ],
-      'post_workout': [
-        'Buenisimo. Como te sentiste? Sin apurar nada.',
-        'Bien hecho. Recuerda escuchar al cuerpo.',
-        'Listo, descansa rico. Eso tambien es entrenar.',
-      ],
-      'weekly_checkin': [
-        'Gracias por compartirlo. Vamos sumando datos.',
-        'Anotado, con calma.',
-      ],
-    },
-    'exigente': {
-      'chat': [
-        'Sin excusas. Que vas a entregar hoy?',
-        'El plan se cumple completo, no a medias. Donde estas?',
-        'Apunta mas alto: que vas a mejorar esta semana?',
-      ],
-      'post_workout': [
-        'Le dejaste todo? Si no, manana mejor.',
-        'Bien. Pero podemos mas. Como manejaste las series finales?',
-        'Buena. Ahora dormir 8 horas. No es opcional.',
-      ],
-      'weekly_checkin': [
-        'Anotado. Espero mejores numeros la proxima.',
-        'Recibido. Vamos por mas.',
-      ],
-    },
-  };
 }

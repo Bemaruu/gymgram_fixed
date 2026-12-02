@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -20,54 +19,50 @@ class WeeklyCheckinService {
         '${m.day.toString().padLeft(2, '0')}';
   }
 
-  Future<bool> submitCheckin(String response) async {
+  Future<String?> submitCheckin(String response) async {
     final uid = _uid;
-    if (uid == null) return false;
-    String? id;
+    if (uid == null) return null;
+    final week = _weekStartIsoDate(DateTime.now());
     try {
-      final row = await _client
-          .from('ai_weekly_checkins')
-          .insert({
-            'user_id': uid,
-            'week_start': _weekStartIsoDate(DateTime.now()),
-            'response': response,
-          })
-          .select('id')
-          .single();
-      id = row['id'] as String?;
-    } catch (e) {
-      debugPrint('WeeklyCheckinService.submitCheckin error: $e');
-      return false;
-    }
-    if (id != null) {
-      unawaited(_triggerAiResponse(id));
-    }
-    return true;
-  }
-
-  Future<void> _triggerAiResponse(String checkinId) async {
-    try {
-      await _client.functions.invoke(
-        'weekly-checkin-response',
-        body: {'checkin_id': checkinId},
+      // Un reintento conserva el registro original de esta semana.
+      await _client.from('ai_weekly_checkins').upsert(
+        {'user_id': uid, 'week_start': week, 'response': response},
+        onConflict: 'user_id,week_start',
+        ignoreDuplicates: true,
       );
-    } catch (e) {
-      debugPrint('weekly-checkin-response invoke error: $e');
+      final row = await _client.from('ai_weekly_checkins').select('id')
+          .eq('user_id', uid).eq('week_start', week).single();
+      final result = await _client.functions.invoke(
+        'weekly-checkin-response',
+        body: {'checkin_id': row['id']},
+      );
+      final data = result.data;
+      final reply = data is Map && data['ok'] == true
+          ? data['assistant_message'] : null;
+      return result.status == 200 && reply is String && reply.trim().isNotEmpty
+          ? reply : null;
+    } catch (error) {
+      debugPrint('Weekly check-in unavailable: ${error.runtimeType}');
+      return null;
     }
   }
 
   Future<bool> hasCheckedInThisWeek() async {
     final uid = _uid;
     if (uid == null) return false;
-    final ws = _weekStartIsoDate(DateTime.now());
     try {
-      final row = await _client
-          .from('ai_weekly_checkins')
-          .select('id')
+      final row = await _client.from('ai_weekly_checkins').select('id')
           .eq('user_id', uid)
-          .eq('week_start', ws)
+          .eq('week_start', _weekStartIsoDate(DateTime.now()))
           .maybeSingle();
-      return row != null;
+      if (row == null) return false;
+      final reply = await _client.from('ai_trainer_messages').select('id')
+          .eq('id', row['id'] as String)
+          .eq('user_id', uid)
+          .eq('role', 'assistant')
+          .eq('message_type', 'weekly_checkin')
+          .maybeSingle();
+      return reply != null;
     } catch (_) {
       return false;
     }

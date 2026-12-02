@@ -37,14 +37,6 @@ serve(async (req) => {
 
   const supabase = serviceClient();
 
-  // Tope duro de costo IA (safety net mensual)
-  try {
-    await enforceMonthlyCap(supabase, user.id, 'post-workout-ai-response');
-  } catch (e) {
-    if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
-    throw e;
-  }
-
   // 1) Cargar el feedback (debe ser del usuario y sin respuesta aun)
   const { data: feedback } = await supabase
     .from('workout_feedback')
@@ -53,10 +45,6 @@ serve(async (req) => {
     .maybeSingle();
   if (!feedback) return errorResponse('Feedback not found', 404);
   if (feedback.user_id !== user.id) return errorResponse('Forbidden', 403);
-  if (feedback.ai_response) {
-    return jsonResponse({ ok: true, already_responded: true });
-  }
-
   // 2) Tier premium
   const { data: profile } = await supabase
     .from('profiles')
@@ -68,6 +56,9 @@ serve(async (req) => {
   if (!profile) return errorResponse('Profile not found', 404);
   if (profile.subscription_tier !== 'premium') {
     return errorResponse('Premium only', 403);
+  }
+  if (feedback.ai_response) {
+    return jsonResponse({ ok: true, already_responded: true, assistant_message: feedback.ai_response });
   }
 
   // 3) Coach config
@@ -113,6 +104,7 @@ serve(async (req) => {
 
   let aiText: string;
   try {
+    await enforceMonthlyCap(supabase, user.id, 'post-workout-ai-response');
     aiText = await chat({
       model: 'gpt-4o-mini', // conversacion post-entreno: frecuente y barata
       temperature: 0.65,
@@ -123,23 +115,28 @@ serve(async (req) => {
       ],
     });
   } catch (e) {
-    const err = e as OpenAIError;
-    console.error('OpenAI error', err);
-    return errorResponse(`AI error: ${err.message}`, err.status ?? 500);
+    if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+    console.error('Post-workout provider failed', (e as OpenAIError).status);
+    return errorResponse('Post-workout feedback temporarily unavailable', 502);
   }
 
   // 5) Actualiza feedback
   const nowIso = new Date().toISOString();
-  await supabase
+  const { data: updated, error: saveError } = await supabase
     .from('workout_feedback')
     .update({ ai_response: aiText, ai_responded_at: nowIso })
-    .eq('id', feedback.id);
+    .eq('id', feedback.id)
+    .is('ai_response', null)
+    .select('id')
+    .maybeSingle();
+  if (saveError) return errorResponse('Could not save post-workout feedback', 503);
+  if (!updated) return jsonResponse({ ok: true, already_responded: true });
 
   // 6) Inserta mensajes en el chat del coach con timestamps explícitos para
   //    garantizar que el mensaje del usuario aparezca antes que la respuesta IA.
   const userMsgAt = nowIso;
-  const aiMsgAt = new Date(Date.now() + 1000).toISOString();
-  await supabase.from('ai_trainer_messages').insert([
+  const aiMsgAt = new Date(Date.now() + 1).toISOString();
+  const { error: chatError } = await supabase.from('ai_trainer_messages').insert([
     {
       user_id: user.id,
       role: 'user',
@@ -155,6 +152,7 @@ serve(async (req) => {
       created_at: aiMsgAt,
     },
   ]);
+  if (chatError) console.error('Post-workout feedback saved but chat history failed', chatError.code);
 
   // 7) Notificación en tabla para que el badge del campana se encienda
   try {

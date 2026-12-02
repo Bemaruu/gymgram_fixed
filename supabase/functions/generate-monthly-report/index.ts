@@ -15,6 +15,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chat, OpenAIError } from '../_shared/openai.ts';
+import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
 import { trainerPersona } from '../_shared/prompts.ts';
 import { pushToUser } from '../_shared/fcm.ts';
 
@@ -48,7 +49,7 @@ async function generateFor(
     .eq('id', userId)
     .maybeSingle();
   if (!profile) return { generated: false, reason: 'no_profile' };
-  if (profile.subscription_tier === 'free') {
+  if (!['plus', 'premium'].includes(profile.subscription_tier)) {
     return { generated: false, reason: 'free_tier' };
   }
   const tier = profile.subscription_tier as Tier;
@@ -295,6 +296,7 @@ ${checkinBlock}`;
 
   let content: string;
   try {
+    await enforceMonthlyCap(supabase, userId, 'generate-monthly-report');
     content = await chat({
       model: isPremium ? 'gpt-4o' : 'gpt-4o-mini',
       temperature: 0.6,
@@ -306,11 +308,12 @@ ${checkinBlock}`;
     });
   } catch (e) {
     const err = e as OpenAIError;
-    console.error('OpenAI error', err);
-    return { generated: false, reason: `ai_error:${err.message}` };
+    if (e instanceof UsageCapError) return { generated: false, reason: 'quota' };
+    console.error('Monthly report provider failed', err.status);
+    return { generated: false, reason: 'ai_error' };
   }
 
-  await supabase.from('ai_monthly_summaries').insert({
+  const { error: saveError } = await supabase.from('ai_monthly_summaries').insert({
     user_id: userId,
     month: monthIso,
     tier_at_generation: tier,
@@ -318,14 +321,21 @@ ${checkinBlock}`;
     content,
     stats,
   });
+  if (saveError?.code === '23505') return { generated: false, reason: 'already_exists' };
+  if (saveError) {
+    console.error('Monthly report save failed', saveError.code);
+    return { generated: false, reason: 'save_error' };
+  }
 
-  await pushToUser(
-    supabase,
-    userId,
-    'Tu reporte del mes esta listo',
-    `${cfg.trainer_name} preparo tu resumen del mes pasado.`,
-    { type: 'monthly_report', month: monthIso },
-  );
+  try {
+    await pushToUser(
+      supabase, userId, 'Tu reporte del mes esta listo',
+      `${cfg.trainer_name} preparo tu resumen del mes pasado.`,
+      { type: 'monthly_report', month: monthIso },
+    );
+  } catch (_) {
+    console.warn('Monthly report saved but notification failed');
+  }
 
   return { generated: true };
 }
@@ -340,6 +350,9 @@ serve(async (req) => {
 
   const supabase = serviceClient();
   const monthIso = body.month ?? firstOfPrevMonthIso();
+  if (!/^\d{4}-(0[1-9]|1[0-2])-01$/.test(monthIso) || monthIso > firstOfPrevMonthIso()) {
+    return errorResponse('Invalid report month', 400);
+  }
 
   // --- (a) modo batch: llamado desde pg_cron via service_role ---
   if (body.batch) {
@@ -373,7 +386,15 @@ serve(async (req) => {
   if (!user) return errorResponse('Unauthorized', 401);
   const targetUser = body.user_id ?? user.id;
   if (targetUser !== user.id) return errorResponse('Forbidden', 403);
+  if (monthIso !== firstOfPrevMonthIso()) return errorResponse('Only the previous month is generated on demand', 400);
 
   const r = await generateFor(supabase, targetUser, monthIso);
-  return jsonResponse({ ok: r.generated, reason: r.reason, month: monthIso });
+  const status = r.reason === 'free_tier' ? 403
+    : r.reason === 'ai_error' ? 502
+    : r.reason === 'save_error' ? 503
+    : r.reason === 'quota' ? 429 : 200;
+  return jsonResponse({
+    ok: r.generated || r.reason === 'already_exists',
+    reason: r.reason, month: monthIso,
+  }, status);
 });

@@ -112,6 +112,7 @@ class _AITrainerChatScreenState extends State<AITrainerChatScreen> {
       _sending = false;
     });
     if (error != null && mounted) {
+      if (_controller.text.isEmpty) _controller.text = text;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(error)),
       );

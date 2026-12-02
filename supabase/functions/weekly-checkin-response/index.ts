@@ -27,14 +27,6 @@ serve(async (req) => {
 
   const supabase = serviceClient();
 
-  // Tope duro de costo IA (safety net mensual)
-  try {
-    await enforceMonthlyCap(supabase, user.id, 'weekly-checkin-response');
-  } catch (e) {
-    if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
-    throw e;
-  }
-
   const { data: checkin } = await supabase
     .from('ai_weekly_checkins')
     .select('id, user_id, response, week_start')
@@ -49,9 +41,18 @@ serve(async (req) => {
     .eq('id', user.id)
     .maybeSingle();
   if (!profile) return errorResponse('Profile not found', 404);
-  if (profile.subscription_tier === 'free') {
+  if (!['plus', 'premium'].includes(profile.subscription_tier)) {
     return errorResponse('Plus or Premium only', 403);
   }
+
+  async function savedReply() {
+    return await supabase.from('ai_trainer_messages').select('content')
+      .eq('id', checkin!.id).eq('user_id', user!.id)
+      .eq('role', 'assistant').eq('message_type', 'weekly_checkin').maybeSingle();
+  }
+  const existing = await savedReply();
+  if (existing.error) return errorResponse('Could not read check-in reply', 503);
+  if (existing.data) return jsonResponse({ ok: true, assistant_message: existing.data.content });
 
   const { data: cfgRow } = await supabase
     .from('ai_trainer_config')
@@ -70,6 +71,7 @@ serve(async (req) => {
 
   let aiText: string;
   try {
+    await enforceMonthlyCap(supabase, user.id, 'weekly-checkin-response');
     aiText = await chat({
       model: 'gpt-4o-mini',
       temperature: 0.6,
@@ -80,27 +82,36 @@ serve(async (req) => {
       ],
     });
   } catch (e) {
-    const err = e as OpenAIError;
-    console.error('OpenAI error', err);
-    return errorResponse(`AI error: ${err.message}`, err.status ?? 500);
+    if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+    console.error('Check-in provider failed', (e as OpenAIError).status);
+    return errorResponse('Could not answer check-in', 502);
   }
 
   // Inserta en el chat del coach como rastro (visible para Premium en su chat)
   // Plus tambien lo guarda; si quisieras esconderlo en Plus, filtra en cliente.
-  await supabase.from('ai_trainer_messages').insert([
+  const now = Date.now();
+  const { error: saveError } = await supabase.from('ai_trainer_messages').insert([
     {
       user_id: user.id,
       role: 'user',
       content: checkin.response,
       message_type: 'weekly_checkin',
+      created_at: new Date(now).toISOString(),
     },
     {
+      id: checkin.id,
       user_id: user.id,
       role: 'assistant',
       content: aiText,
       message_type: 'weekly_checkin',
+      created_at: new Date(now + 1).toISOString(),
     },
   ]);
+  if (saveError?.code === '23505') {
+    const saved = await savedReply();
+    if (saved.data) return jsonResponse({ ok: true, assistant_message: saved.data.content });
+  }
+  if (saveError) return errorResponse('Could not save check-in reply', 503);
 
   return jsonResponse({ ok: true, assistant_message: aiText });
 });

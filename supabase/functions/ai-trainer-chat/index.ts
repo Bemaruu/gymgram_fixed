@@ -29,22 +29,15 @@ serve(async (req) => {
 
   const user = await getAuthedUser(req);
   if (!user) return errorResponse('Unauthorized', 401);
+  const userId = user.id;
 
   let body: { content?: string } = {};
   try { body = await req.json(); } catch {}
-  const content = (body.content ?? '').trim();
+  const content = typeof body.content === 'string' ? body.content.trim() : '';
   if (!content) return errorResponse('content required', 400);
   if (content.length > 2000) return errorResponse('content too long', 400);
 
   const supabase = serviceClient();
-
-  // Tope duro de costo IA (safety net mensual)
-  try {
-    await enforceMonthlyCap(supabase, user.id, 'ai-trainer-chat');
-  } catch (e) {
-    if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
-    throw e;
-  }
 
   // 1) Tier check
   const { data: profile } = await supabase
@@ -62,49 +55,32 @@ serve(async (req) => {
   // 2) Daily limit
   const startOfDay = new Date();
   startOfDay.setUTCHours(0, 0, 0, 0);
-  const { data: todayRows } = await supabase
+  const { count: usedToday, error: quotaError } = await supabase
     .from('ai_trainer_messages')
-    .select('id')
+    .select('id', { count: 'exact', head: true })
     .eq('user_id', user.id)
     .eq('role', 'user')
+    .eq('message_type', 'chat')
     .gte('created_at', startOfDay.toISOString());
-  const usedToday = (todayRows as unknown[] | null)?.length ?? 0;
+  if (quotaError || usedToday == null) return errorResponse('Could not verify chat quota', 503);
   if (usedToday >= DAILY_LIMIT) {
     return errorResponse('Daily message limit reached', 429);
   }
 
-  // 3) Inserta msg user
-  const { error: insertUserErr } = await supabase
-    .from('ai_trainer_messages')
-    .insert({
-      user_id: user.id,
-      role: 'user',
-      content,
-      message_type: 'chat',
-    });
-  if (insertUserErr) {
-    console.error('insert user msg error', insertUserErr);
-    return errorResponse('Could not record message', 500);
+  async function saveExchange(reply: string) {
+    const now = Date.now();
+    const { error } = await supabase.from('ai_trainer_messages').insert([
+      { user_id: userId, role: 'user', content, message_type: 'chat', created_at: new Date(now).toISOString() },
+      { user_id: userId, role: 'assistant', content: reply, message_type: 'chat', created_at: new Date(now + 1).toISOString() },
+    ]);
+    if (error) {
+      console.error('Could not save coach exchange', error.code);
+      return errorResponse('Could not save coach reply', 503);
+    }
+    return jsonResponse({ ok: true, assistant_message: reply, daily_used: usedToday! + 1 });
   }
 
-  // 3.5) Pre-filtro anti-abuso: inyección de prompt / jailbreak, código,
-  // sondeo de internals/seguridad o pedir datos de otros usuarios se rechazan
-  // SIN llamar al modelo (costo 0 y rechazo garantizado). El mensaje ya quedó
-  // registrado, así que el intento consume cuota diaria.
-  const guard = screenUserMessage(content);
-  if (guard.blocked) {
-    await supabase.from('ai_trainer_messages').insert({
-      user_id: user.id,
-      role: 'assistant',
-      content: CANNED_REFUSAL,
-      message_type: 'chat',
-    });
-    return jsonResponse({
-      ok: true,
-      assistant_message: CANNED_REFUSAL,
-      daily_used: usedToday + 1,
-    });
-  }
+  if (screenUserMessage(content).blocked) return saveExchange(CANNED_REFUSAL);
 
   // 4) Config + history
   const { data: cfgRow } = await supabase
@@ -159,11 +135,13 @@ serve(async (req) => {
     // Guardarraíl reforzado como último system: ancla las reglas DESPUÉS del
     // historial para resistir intentos de inyección dentro de los mensajes.
     { role: 'system', content: GUARDRAIL_REMINDER },
+    { role: 'user', content },
   ];
 
   // 6) OpenAI
   let aiText: string;
   try {
+    await enforceMonthlyCap(supabase, user.id, 'ai-trainer-chat');
     aiText = await chat({
       model: 'gpt-4o-mini',
       temperature: 0.7,
@@ -171,25 +149,10 @@ serve(async (req) => {
       messages,
     });
   } catch (e) {
-    const err = e as OpenAIError;
-    console.error('OpenAI error', err);
-    return errorResponse(`AI error: ${err.message}`, err.status ?? 500);
+    if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+    console.error('Coach provider failed', (e as OpenAIError).status);
+    return errorResponse('Coach temporarily unavailable', 502);
   }
 
-  // 7) Inserta assistant (RLS bloquea desde cliente, service role OK)
-  const { error: insertAiErr } = await supabase
-    .from('ai_trainer_messages')
-    .insert({
-      user_id: user.id,
-      role: 'assistant',
-      content: aiText,
-      message_type: 'chat',
-    });
-  if (insertAiErr) console.error('insert assistant msg error', insertAiErr);
-
-  return jsonResponse({
-    ok: true,
-    assistant_message: aiText,
-    daily_used: usedToday + 1,
-  });
+  return saveExchange(aiText);
 });

@@ -275,7 +275,7 @@ class SupabaseService {
     if (safeQuery.isEmpty) return [];
     var q = client
         .from('public_profiles')
-        .select('id, username, full_name, avatar_url, bio, fitness_goal')
+        .select('id, username, full_name, avatar_url, bio')
         .ilike('username', '%$safeQuery%');
     if (uid != null) q = q.neq('id', uid);
     final result = await q.limit(25);
@@ -297,7 +297,7 @@ class SupabaseService {
   Future<Map<String, dynamic>?> getProfileById(String userId) async {
     return await client
         .from('public_profiles')
-        .select('id, username, full_name, avatar_url, bio, fitness_goal, training_location, is_official')
+        .select('id, username, full_name, avatar_url, bio, is_official')
         .eq('id', userId)
         .maybeSingle();
   }
@@ -374,7 +374,7 @@ class SupabaseService {
     if ((rows as List).isEmpty) return [];
     final ids = rows.map((r) => r['follower_id'] as String).toList();
     final profiles = await client
-        .from('profiles')
+        .from('public_profiles')
         .select('id, username, full_name, avatar_url')
         .inFilter('id', ids);
     return (profiles as List).cast<Map<String, dynamic>>();
@@ -388,7 +388,7 @@ class SupabaseService {
     if ((rows as List).isEmpty) return [];
     final ids = rows.map((r) => r['following_id'] as String).toList();
     final profiles = await client
-        .from('profiles')
+        .from('public_profiles')
         .select('id, username, full_name, avatar_url')
         .inFilter('id', ids);
     return (profiles as List).cast<Map<String, dynamic>>();
