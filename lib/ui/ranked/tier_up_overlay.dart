@@ -225,7 +225,7 @@ class _TierUpOverlayState extends State<TierUpOverlay>
       backgroundColor: Colors.transparent,
       body: Stack(
         children: [
-          // Fondo + vignette.
+          // Fondo de la celebración.
           Positioned.fill(
             child: Opacity(
               opacity: _enter.value,
@@ -233,24 +233,12 @@ class _TierUpOverlayState extends State<TierUpOverlay>
             ),
           ),
 
-          // Oleadas púrpura (solo Inmortal) antes del flash.
-          if (_isInmortal && v < _fFlashStart)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: CustomPaint(
-                  painter: _InmortalWavesPainter(
-                    progress: (v / _fFlashStart).clamp(0.0, 1.0),
-                  ),
-                ),
-              ),
-            ),
-
           // Contenido central.
           Center(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                _buildEmblemStage(color),
+                _buildEmblemStage(),
                 _buildRpBar(color),
                 const SizedBox(height: 18),
                 _buildTexts(color),
@@ -258,29 +246,13 @@ class _TierUpOverlayState extends State<TierUpOverlay>
             ),
           ),
 
-          // Shockwave + burst (durante/después del reveal).
-          if (v >= _fRevealStart)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: CustomPaint(
-                  painter: _RevealEffectsPainter(
-                    revealValue: _reveal.value,
-                    settleValue: _settle.value,
-                    color: _isInmortal ? const Color(0xFFE9CDFF) : color,
-                    particleCount: _isInmortal ? 40 : 24,
-                    isInmortal: _isInmortal,
-                  ),
-                ),
-              ),
-            ),
-
           // FLASH white-out / dorado.
           if (v >= _fFlashStart && v < _fRevealStart + 0.02)
             Positioned.fill(
               child: IgnorePointer(
                 child: Opacity(
                   opacity:
-                      (math.sin(_flash.value * math.pi)).clamp(0.0, 1.0),
+                      (math.sin(_flash.value * math.pi)).clamp(0.0, 1.0) * 0.18,
                   child: Container(
                     color: _isInmortal
                         ? const Color(0xFFFFF6D6)
@@ -383,12 +355,6 @@ class _TierUpOverlayState extends State<TierUpOverlay>
                           ],
                         ),
                         borderRadius: BorderRadius.circular(6),
-                        boxShadow: [
-                          BoxShadow(
-                            color: color.withValues(alpha: 0.6),
-                            blurRadius: 12,
-                          ),
-                        ],
                       ),
                     ),
                   ),
@@ -401,7 +367,7 @@ class _TierUpOverlayState extends State<TierUpOverlay>
     );
   }
 
-  Widget _buildEmblemStage(Color color) {
+  Widget _buildEmblemStage() {
     final v = _c.value;
     final tierToShow = _swapped ? _newTier : widget.oldTier;
 
@@ -421,37 +387,14 @@ class _TierUpOverlayState extends State<TierUpOverlay>
       scale = _reveal.value; // elasticOut 0..1 (overshoot incluido)
     }
 
-    // Glow: máximo en overload y reveal.
-    double glowBlur = 20;
-    if (v >= _fOverloadStart && v < _fFlashStart) {
-      final span = _fFlashStart - _fOverloadStart;
-      final p = span > 0 ? (v - _fOverloadStart) / span : 0.0;
-      glowBlur = 20 + p * 40;
-    } else if (_swapped) {
-      glowBlur = 20 + (_reveal.value.clamp(0.0, 1.0)) * 40;
-    }
-
     final emblem = Transform.translate(
       offset: Offset(shake, 0),
       child: Transform.scale(
         scale: scale <= 0 ? 0.01 : scale,
-        child: Container(
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            boxShadow: [
-              BoxShadow(
-                color: tierColorOf(tierToShow)
-                    .withValues(alpha: _swapped ? 0.9 : 0.6),
-                blurRadius: glowBlur,
-                spreadRadius: glowBlur * 0.15,
-              ),
-            ],
-          ),
-          child: TierEmblem(
-            tier: tierToShow,
-            size: size,
-            animated: _swapped && v >= _fSettleStart,
-          ),
+        child: TierEmblem(
+          tier: tierToShow,
+          size: size,
+          animated: _swapped && v >= _fSettleStart,
         ),
       ),
     );
@@ -628,147 +571,20 @@ class _TierUpOverlayState extends State<TierUpOverlay>
 }
 
 // ============================================================
-// Fondo con vignette (y gradiente radial púrpura para Inmortal)
+// Fondo de la celebración
 // ============================================================
-
 class _Background extends StatelessWidget {
-  final bool isInmortal;
   const _Background({required this.isInmortal});
+
+  final bool isInmortal;
 
   @override
   Widget build(BuildContext context) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: isInmortal
-            ? const RadialGradient(
-                center: Alignment(0, -0.15),
-                radius: 1.2,
-                colors: [Color(0xFF1A0A2E), Color(0xFF040E18)],
-              )
-            : const RadialGradient(
-                center: Alignment(0, -0.1),
-                radius: 1.3,
-                colors: [Color(0xFF0A1726), Color(0xFF040E18)],
-              ),
-      ),
-      child: const DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: RadialGradient(
-            radius: 1.0,
-            colors: [Colors.transparent, Color(0xCC000000)],
-            stops: [0.55, 1.0],
-          ),
-        ),
-        child: SizedBox.expand(),
-      ),
+    return ColoredBox(
+      color: isInmortal ? const Color(0xFF171428) : AppColors.darkSurface,
+      child: const SizedBox.expand(),
     );
   }
-}
-
-// ============================================================
-// Shockwave + burst de partículas en el reveal
-// ============================================================
-
-class _RevealEffectsPainter extends CustomPainter {
-  final double revealValue;
-  final double settleValue;
-  final Color color;
-  final int particleCount;
-  final bool isInmortal;
-
-  _RevealEffectsPainter({
-    required this.revealValue,
-    required this.settleValue,
-    required this.color,
-    required this.particleCount,
-    required this.isInmortal,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final c = size.center(Offset.zero);
-    final t = revealValue.clamp(0.0, 1.0);
-
-    // Shockwave: anillo expandiéndose, se desvanece.
-    if (t > 0 && t < 1.2) {
-      final r = t * size.shortestSide * 0.7;
-      final ringPaint = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = (1 - t).clamp(0.0, 1.0) * 6 + 1
-        ..color = color.withValues(alpha: (1 - t).clamp(0.0, 1.0) * 0.7);
-      canvas.drawCircle(c, r, ringPaint);
-    }
-
-    // Rayos radiales (solo Inmortal).
-    if (isInmortal && t > 0) {
-      final rayPaint = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2
-        ..color = const Color(0xFFE9CDFF)
-            .withValues(alpha: (1 - t).clamp(0.0, 1.0) * 0.5);
-      for (int i = 0; i < 12; i++) {
-        final a = (i / 12) * 2 * math.pi;
-        final len = t * size.shortestSide * 0.6;
-        canvas.drawLine(
-          c,
-          Offset(c.dx + math.cos(a) * len, c.dy + math.sin(a) * len),
-          rayPaint,
-        );
-      }
-    }
-
-    // Burst de partículas: salen del centro y caen con settle.
-    final rng = math.Random(42);
-    final paint = Paint()..style = PaintingStyle.fill;
-    final spread = t * size.shortestSide * 0.55;
-    final fall = settleValue * size.height * 0.35;
-    for (int i = 0; i < particleCount; i++) {
-      final a = (i / particleCount) * 2 * math.pi +
-          rng.nextDouble() * 0.4;
-      final dist = spread * (0.5 + rng.nextDouble() * 0.5);
-      final px = c.dx + math.cos(a) * dist;
-      final py = c.dy + math.sin(a) * dist + fall;
-      final alpha = (1 - settleValue).clamp(0.0, 1.0);
-      paint.color = color.withValues(alpha: alpha * 0.85);
-      canvas.drawCircle(
-          Offset(px, py), 2 + rng.nextDouble() * 2.5, paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _RevealEffectsPainter old) =>
-      old.revealValue != revealValue ||
-      old.settleValue != settleValue ||
-      old.color != color;
-}
-
-// ============================================================
-// Oleadas de glow púrpura (Inmortal, antes del flash)
-// ============================================================
-
-class _InmortalWavesPainter extends CustomPainter {
-  final double progress; // 0..1 hasta el flash
-  _InmortalWavesPainter({required this.progress});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final c = size.center(Offset.zero);
-    for (int i = 0; i < 3; i++) {
-      final phase = (progress * 3 - i).clamp(0.0, 1.0);
-      if (phase <= 0) continue;
-      final r = phase * size.shortestSide * 0.7;
-      final paint = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 3
-        ..color = const Color(0xFFB14CFF)
-            .withValues(alpha: (1 - phase).clamp(0.0, 1.0) * 0.4);
-      canvas.drawCircle(c, r, paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _InmortalWavesPainter old) =>
-      old.progress != progress;
 }
 
 // ============================================================

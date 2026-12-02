@@ -1,8 +1,5 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -14,6 +11,7 @@ import '../../models/season_reward_model.dart';
 import '../../models/weekly_mission_model.dart';
 import '../../services/ranked_service.dart';
 import '../../services/subscription_service.dart';
+import '../../widgets/tier_emblem_badge.dart';
 import 'all_tiers_screen.dart';
 import 'match/match_challenge_banner.dart';
 import 'match/challenge_friend_sheet.dart';
@@ -325,7 +323,7 @@ class _RankedScreenState extends State<RankedScreen> {
       children: [
         if (_season != null) _SeasonHeroBanner(season: _season!),
         (_isPremium
-                ? _RotatingGradientBorder(
+                ? _PremiumEmblemFrame(
                     size: 168,
                     child: TierEmblem(tier: tier, size: 150, animated: true),
                   )
@@ -338,26 +336,16 @@ class _RankedScreenState extends State<RankedScreen> {
                 duration: 480.ms,
                 curve: Curves.easeOutCubic),
         const SizedBox(height: 16),
-        ShaderMask(
-          shaderCallback: (rect) => LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [
-              Colors.white,
-              Color.lerp(color, Colors.white, 0.35)!,
-            ],
-          ).createShader(rect),
-          child: Text(
-            isInmortal
-                ? _tierLabel(tier).toUpperCase()
-                : '${_tierLabel(tier).toUpperCase()} ${p.romanDivision()}',
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 30,
-              fontWeight: FontWeight.w900,
-              letterSpacing: 2.4,
-              height: 1.0,
-            ),
+        Text(
+          isInmortal
+              ? _tierLabel(tier).toUpperCase()
+              : '${_tierLabel(tier).toUpperCase()} ${p.romanDivision()}',
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 30,
+            fontWeight: FontWeight.w900,
+            letterSpacing: 2.4,
+            height: 1.0,
           ),
         ).animate().fadeIn(delay: 120.ms, duration: 420.ms).slideY(
               begin: 0.25,
@@ -607,13 +595,6 @@ class _RankedScreenState extends State<RankedScreen> {
           color: const Color(0xFF1A1A2E),
           borderRadius: BorderRadius.circular(16),
           border: Border.all(color: color.withValues(alpha: 0.55)),
-          boxShadow: [
-            BoxShadow(
-              color: color.withValues(alpha: 0.18),
-              blurRadius: 18,
-              spreadRadius: -4,
-            ),
-          ],
         ),
         child: const Text(
           '🔥 Eres top 500 global. Mantén tu posición — el decay es agresivo aquí.',
@@ -745,13 +726,6 @@ class _RankedScreenState extends State<RankedScreen> {
         borderRadius: BorderRadius.circular(16),
         border: Border.all(
             color: const Color(0xFFFFD700).withValues(alpha: 0.55)),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFFFFD700).withValues(alpha: 0.15),
-            blurRadius: 18,
-            spreadRadius: -4,
-          ),
-        ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1096,13 +1070,7 @@ class _RankedScreenState extends State<RankedScreen> {
         height: 80,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          gradient: RadialGradient(
-            colors: [
-              color.withValues(alpha: 0.45),
-              color.withValues(alpha: 0.15),
-              Colors.transparent,
-            ],
-          ),
+          color: AppColors.darkSurfaceElevated,
           border: Border.all(color: color.withValues(alpha: 0.8), width: 1.4),
         ),
         child: Center(
@@ -1110,10 +1078,6 @@ class _RankedScreenState extends State<RankedScreen> {
             _iconForTier(tier),
             color: Colors.white,
             size: 36,
-            shadows: [
-              Shadow(color: color, blurRadius: 12),
-              Shadow(color: color.withValues(alpha: 0.6), blurRadius: 4),
-            ],
           ),
         ),
       ),
@@ -1547,15 +1511,12 @@ class _PodiumSlotState extends State<_PodiumSlot>
             gradient: LinearGradient(
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
-              colors: [widget.color, widget.color.withValues(alpha: 0.3)],
+              colors: [
+                Color.lerp(AppColors.darkSurfaceCard, widget.color, 0.54)!,
+                Color.lerp(AppColors.darkSurfaceCard, widget.color, 0.2)!,
+              ],
             ),
             borderRadius: const BorderRadius.vertical(top: Radius.circular(8)),
-            boxShadow: [
-              BoxShadow(
-                color: widget.color.withValues(alpha: 0.4),
-                blurRadius: 20,
-              ),
-            ],
           ),
           child: Center(
             child: Text(
@@ -1657,81 +1618,25 @@ class _TierGoalData {
 // _RotatingGradientBorder — anillo animado premium (Tarea 12)
 // ============================================================
 
-class _RotatingGradientBorder extends StatefulWidget {
+class _PremiumEmblemFrame extends StatelessWidget {
+  const _PremiumEmblemFrame({required this.size, required this.child});
+
   final double size;
   final Widget child;
-  const _RotatingGradientBorder({required this.size, required this.child});
-
-  @override
-  State<_RotatingGradientBorder> createState() =>
-      _RotatingGradientBorderState();
-}
-
-class _RotatingGradientBorderState extends State<_RotatingGradientBorder>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _spin;
-
-  @override
-  void initState() {
-    super.initState();
-    _spin = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 8000),
-    )..repeat();
-  }
-
-  @override
-  void dispose() {
-    _spin.dispose();
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: widget.size,
-      height: widget.size,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          AnimatedBuilder(
-            animation: _spin,
-            builder: (_, __) => CustomPaint(
-              size: Size(widget.size, widget.size),
-              painter: _RingPainter(phase: _spin.value),
-            ),
-          ),
-          widget.child,
-        ],
+    return SizedBox.square(
+      dimension: size,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(color: AppColors.ember200.withValues(alpha: 0.6)),
+        ),
+        child: Center(child: child),
       ),
     );
   }
-}
-
-class _RingPainter extends CustomPainter {
-  final double phase;
-  _RingPainter({required this.phase});
-
-  static const _gold = Color(0xFFFFD700);
-  static const _orange = Color(0xFFFF6B35);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final c = size.center(Offset.zero);
-    final radius = size.shortestSide / 2 - 3;
-    final paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 5
-      ..shader = SweepGradient(
-        transform: GradientRotation(phase * 2 * math.pi),
-        colors: const [_gold, _orange, _gold],
-        stops: const [0.0, 0.5, 1.0],
-      ).createShader(Rect.fromCircle(center: c, radius: radius));
-    canvas.drawCircle(c, radius, paint);
-  }
-
-  @override
-  bool shouldRepaint(covariant _RingPainter old) => old.phase != phase;
 }
 
 // ============================================================
@@ -2123,7 +2028,7 @@ class TierEmblem extends StatefulWidget {
 }
 
 class _TierEmblemState extends State<TierEmblem>
-    with TickerProviderStateMixin {
+    with SingleTickerProviderStateMixin {
   late final AnimationController _breath;
 
   @override
@@ -2133,8 +2038,25 @@ class _TierEmblemState extends State<TierEmblem>
       vsync: this,
       duration: const Duration(milliseconds: 1800),
     );
-    if (widget.animated) {
-      _breath.repeat(reverse: true);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(TierEmblem oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.animated != oldWidget.animated) _syncAnimation();
+  }
+
+  void _syncAnimation() {
+    if (widget.animated && !MediaQuery.disableAnimationsOf(context)) {
+      if (!_breath.isAnimating) _breath.repeat(reverse: true);
+    } else {
+      _breath.reset();
     }
   }
 
@@ -2146,185 +2068,15 @@ class _TierEmblemState extends State<TierEmblem>
 
   @override
   Widget build(BuildContext context) {
-    final color = tierColorOf(widget.tier);
-    final size = widget.size;
-    final isDiamondPlus =
-        widget.tier == RankedTier.diamante || widget.tier == RankedTier.inmortal;
-
     return AnimatedBuilder(
       animation: _breath,
-      builder: (_, __) {
-        final scale = 1.0 + (widget.animated ? _breath.value * 0.03 : 0.0);
-        final curved = Curves.easeInOut.transform(_breath.value);
-        return Transform.scale(
-          scale: scale,
-          child: SizedBox(
-            width: size,
-            height: size,
-            child: Stack(
-              alignment: Alignment.center,
-              clipBehavior: Clip.none,
-              children: [
-                // Aura externa con glow del color del tier
-                Container(
-                  width: size,
-                  height: size,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: RadialGradient(
-                      colors: [
-                        color.withValues(alpha: 0.32),
-                        color.withValues(alpha: 0.08),
-                        Colors.transparent,
-                      ],
-                      stops: const [0.0, 0.65, 1.0],
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: color.withValues(
-                            alpha: isDiamondPlus ? 0.80 : 0.50),
-                        blurRadius: size * 0.22,
-                        spreadRadius: size * 0.02,
-                      ),
-                    ],
-                  ),
-                ),
-                // Emblema SVG (medallón completo)
-                SizedBox(
-                  width: size * 0.86,
-                  height: size * 0.86,
-                  child: SvgPicture.asset(
-                    'assets/ranks/${_assetName(widget.tier)}.svg',
-                    fit: BoxFit.contain,
-                  ),
-                ),
-                // Partículas orbitando — solo diamante+inmortal
-                if (isDiamondPlus && widget.animated)
-                  Positioned.fill(
-                    child: OrbitParticles(
-                      color: widget.tier == RankedTier.inmortal
-                          ? const Color(0xFFEDD7FF)
-                          : Colors.white,
-                      radius: size * 0.46,
-                      count: 8,
-                      progress: curved,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
+      child: TierEmblemBadge(tier: widget.tier, size: widget.size),
+      builder: (_, child) => Transform.scale(
+        scale: 1 + Curves.easeInOut.transform(_breath.value) * 0.03,
+        child: child,
+      ),
     );
   }
-
-  String _assetName(RankedTier t) {
-    switch (t) {
-      case RankedTier.hierro:
-        return 'hierro';
-      case RankedTier.bronce:
-        return 'bronce';
-      case RankedTier.plata:
-        return 'plata';
-      case RankedTier.oro:
-        return 'oro';
-      case RankedTier.platino:
-        return 'platino';
-      case RankedTier.diamante:
-        return 'diamante';
-      case RankedTier.inmortal:
-        return 'inmortal';
-    }
-  }
-
-}
-
-
-class OrbitParticles extends StatefulWidget {
-  final Color color;
-  final double radius;
-  final int count;
-  final double progress;
-  const OrbitParticles({
-    super.key,
-    required this.color,
-    required this.radius,
-    required this.count,
-    required this.progress,
-  });
-
-  @override
-  State<OrbitParticles> createState() => _OrbitParticlesState();
-}
-
-class _OrbitParticlesState extends State<OrbitParticles>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _orbit;
-
-  @override
-  void initState() {
-    super.initState();
-    _orbit = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 6),
-    )..repeat();
-  }
-
-  @override
-  void dispose() {
-    _orbit.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _orbit,
-      builder: (_, __) {
-        return CustomPaint(
-          painter: OrbitPainter(
-            color: widget.color,
-            radius: widget.radius,
-            count: widget.count,
-            phase: _orbit.value,
-          ),
-        );
-      },
-    );
-  }
-}
-
-class OrbitPainter extends CustomPainter {
-  final Color color;
-  final double radius;
-  final int count;
-  final double phase;
-  OrbitPainter({
-    required this.color,
-    required this.radius,
-    required this.count,
-    required this.phase,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final c = size.center(Offset.zero);
-    final paint = Paint()
-      ..style = PaintingStyle.fill
-      ..color = color.withValues(alpha: 0.7);
-    for (int i = 0; i < count; i++) {
-      final angle = (i / count) * 2 * math.pi + phase * 2 * math.pi;
-      final p = Offset(
-        c.dx + radius * math.cos(angle),
-        c.dy + radius * math.sin(angle),
-      );
-      canvas.drawCircle(p, 3, paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant OrbitPainter old) =>
-      old.phase != phase || old.color != color || old.count != count;
 }
 
 // ============================================================
@@ -2367,15 +2119,10 @@ class _SeasonHeroBanner extends StatelessWidget {
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: colors,
+          colors: colors
+              .map((color) => Color.lerp(AppColors.darkSurfaceCard, color, 0.42)!)
+              .toList(),
         ),
-        boxShadow: [
-          BoxShadow(
-            color: colors[0].withValues(alpha: 0.25),
-            blurRadius: 24,
-            offset: const Offset(0, 6),
-          ),
-        ],
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,

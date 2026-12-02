@@ -1,12 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../models/ranked_profile_model.dart';
 import '../services/ranked_service.dart';
 import '../services/subscription_service.dart';
 import '../ui/ranked/ranked_screen.dart';
+import 'tier_emblem_badge.dart';
 
 /// Preview de Rango Fitness en la pestaña de perfil.
 ///
@@ -202,38 +201,8 @@ class _PremiumRankPreviewState extends State<PremiumRankPreview> {
     );
   }
 
-  List<Widget> _buildMeasurementTicks(Color color) {
-    // 4 ticks cardinales (12, 3, 6, 9) tangentes al borde interior del disco.
-    // Disco Ø 78 → radio 39. Tick a 30dp del centro.
-    const double radius = 30;
-    final tickColor = color.withValues(alpha: 0.65);
-    return [
-      // 12 (top)
-      Transform.translate(
-        offset: const Offset(0, -radius),
-        child: Container(width: 1, height: 5, color: tickColor),
-      ),
-      // 6 (bottom)
-      Transform.translate(
-        offset: const Offset(0, radius),
-        child: Container(width: 1, height: 5, color: tickColor),
-      ),
-      // 3 (right)
-      Transform.translate(
-        offset: const Offset(radius, 0),
-        child: Container(width: 5, height: 1, color: tickColor),
-      ),
-      // 9 (left)
-      Transform.translate(
-        offset: const Offset(-radius, 0),
-        child: Container(width: 5, height: 1, color: tickColor),
-      ),
-    ];
-  }
-
   Widget _buildUnrankedCard() {
     const Color silver = Color(0xFFB8C5D6);
-    const Color silverDeep = Color(0xFF6B7C90);
     const Color skyAccent = Color(0xFF63C8FC);
     const Color trackBg = Color(0xFF13314E);
 
@@ -256,13 +225,6 @@ class _PremiumRankPreviewState extends State<PremiumRankPreview> {
           ),
           borderRadius: BorderRadius.circular(20),
           border: Border.all(color: silver.withValues(alpha: 0.18), width: 1),
-          boxShadow: [
-            BoxShadow(
-              color: skyAccent.withValues(alpha: 0.08),
-              blurRadius: 24,
-              offset: const Offset(0, 10),
-            ),
-          ],
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -296,20 +258,8 @@ class _PremiumRankPreviewState extends State<PremiumRankPreview> {
                         decoration: BoxDecoration(
                           color: skyAccent,
                           shape: BoxShape.circle,
-                          boxShadow: [
-                            BoxShadow(
-                              color: skyAccent.withValues(alpha: 0.80),
-                              blurRadius: 6,
-                            ),
-                          ],
                         ),
-                      )
-                          .animate(onPlay: (c) => c.repeat(reverse: true))
-                          .fadeIn(
-                            begin: 0.6,
-                            duration: 1200.ms,
-                            curve: Curves.easeInOut,
-                          ),
+                      ),
                       const SizedBox(width: 6),
                       const Text(
                         'RANKED',
@@ -355,132 +305,35 @@ class _PremiumRankPreviewState extends State<PremiumRankPreview> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      SizedBox(
-                        width: 110,
-                        height: 110,
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            // Capa 1: halo radial externo pulsante
-                            Container(
-                              width: 110,
-                              height: 110,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                gradient: RadialGradient(
-                                  colors: [
-                                    skyAccent.withValues(alpha: 0.22),
-                                    Colors.transparent,
-                                  ],
-                                ),
-                              ),
-                            )
-                                .animate(
-                                  onPlay: (c) => c.repeat(reverse: true),
-                                )
-                                .scale(
-                                  begin: const Offset(0.92, 0.92),
-                                  end: const Offset(1.08, 1.08),
-                                  duration: 2400.ms,
-                                  curve: Curves.easeInOut,
-                                ),
-                            // Capa 3: disco base plata cóncavo
-                            Container(
-                              width: 78,
-                              height: 78,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                gradient: RadialGradient(
-                                  stops: const [0.0, 0.6, 1.0],
-                                  colors: [
-                                    silver.withValues(alpha: 0.05),
-                                    silver.withValues(alpha: 0.18),
-                                    silverDeep.withValues(alpha: 0.28),
-                                  ],
-                                ),
-                                border: Border.all(
-                                  color: silver.withValues(alpha: 0.85),
-                                  width: 1.2,
-                                ),
-                              ),
-                              // Sombra interna (concavidad)
-                              child: Container(
-                                margin: const EdgeInsets.all(4),
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  gradient: RadialGradient(
-                                    colors: [
-                                      Colors.transparent,
-                                      const Color(0xFF091D2E)
-                                          .withValues(alpha: 0.40),
-                                    ],
-                                  ),
-                                ),
+                      SizedBox.square(
+                        dimension: 110,
+                        child: Center(
+                          child: Container(
+                            width: 78,
+                            height: 78,
+                            decoration: BoxDecoration(
+                              color: trackBg,
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(
+                                color: silver.withValues(alpha: 0.45),
                               ),
                             ),
-                            // Capa 5: 4 ticks de medición (12/3/6/9)
-                            ..._buildMeasurementTicks(silver),
-                            // Capa 4: núcleo pulsante (latido)
-                            Container(
-                              width: 28,
-                              height: 28,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                gradient: RadialGradient(
-                                  stops: const [0.0, 0.4, 1.0],
-                                  colors: [
-                                    Colors.white.withValues(alpha: 0.95),
-                                    skyAccent.withValues(alpha: 0.85),
-                                    skyAccent.withValues(alpha: 0.0),
-                                  ],
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: skyAccent.withValues(alpha: 0.55),
-                                    blurRadius: 14,
-                                  ),
-                                ],
-                              ),
-                            )
-                                .animate(
-                                  onPlay: (c) => c.repeat(reverse: true),
-                                )
-                                .scale(
-                                  begin: const Offset(0.85, 0.85),
-                                  end: const Offset(1.15, 1.15),
-                                  duration: 1400.ms,
-                                  curve: Curves.easeInOut,
-                                ),
-                          ],
+                            child: const Icon(
+                              PhosphorIconsRegular.shield,
+                              size: 36,
+                              color: silver,
+                            ),
+                          ),
                         ),
                       ),
                       const SizedBox(height: 12),
-                      ShaderMask(
-                        shaderCallback: (rect) => const LinearGradient(
-                          begin: Alignment.centerLeft,
-                          end: Alignment.centerRight,
-                          stops: [0.0, 0.5, 1.0],
-                          colors: [
-                            Colors.white,
-                            silver,
-                            Colors.white,
-                          ],
-                        ).createShader(rect),
-                        blendMode: BlendMode.srcIn,
-                        child: const Text(
-                          'ASPIRANTE',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: 2.4,
-                            shadows: [
-                              Shadow(
-                                color: Color(0x4D63C8FC),
-                                blurRadius: 8,
-                              ),
-                            ],
-                          ),
+                      const Text(
+                        'ASPIRANTE',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 2.4,
                         ),
                       ),
                       const SizedBox(height: 4),
@@ -678,7 +531,7 @@ class _PremiumRankPreviewState extends State<PremiumRankPreview> {
     final progress = p.progressToNextTier();
     final (lo, hi) = p.tierRange();
     final isInmortal = p.tier == RankedTier.inmortal;
-    final tierColor = _tierColor(p.tier);
+    final tierColor = TierEmblemBadge.colorOf(p.tier);
 
     return InkWell(
       borderRadius: BorderRadius.circular(18),
@@ -696,59 +549,13 @@ class _PremiumRankPreviewState extends State<PremiumRankPreview> {
           ),
           borderRadius: BorderRadius.circular(18),
           border: Border.all(color: tierColor.withValues(alpha: 0.28), width: 1),
-          boxShadow: [
-            BoxShadow(
-              color: tierColor.withValues(alpha: 0.18),
-              blurRadius: 22,
-              spreadRadius: -4,
-              offset: const Offset(0, 6),
-            ),
-          ],
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               children: [
-                // Emblema SVG con aura del tier
-                SizedBox(
-                  width: 68,
-                  height: 68,
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      Container(
-                        width: 68,
-                        height: 68,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          gradient: RadialGradient(
-                            colors: [
-                              tierColor.withValues(
-                                  alpha: _isLowLuminanceTier(p.tier) ? 0.55 : 0.35),
-                              tierColor.withValues(
-                                  alpha: _isLowLuminanceTier(p.tier) ? 0.15 : 0.05),
-                              Colors.transparent,
-                            ],
-                            stops: const [0.0, 0.55, 1.0],
-                          ),
-                        ),
-                      ),
-                      SvgPicture.asset(
-                        'assets/ranks/${_assetName(p.tier)}.svg',
-                        width: 58,
-                        height: 58,
-                      ),
-                    ],
-                  ),
-                )
-                    .animate(onPlay: (c) => c.repeat(reverse: true))
-                    .scale(
-                      duration: const Duration(milliseconds: 2400),
-                      begin: const Offset(1.0, 1.0),
-                      end: const Offset(1.04, 1.04),
-                      curve: Curves.easeInOut,
-                    ),
+                TierEmblemBadge(tier: p.tier, size: 68),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Column(
@@ -843,48 +650,5 @@ class _PremiumRankPreviewState extends State<PremiumRankPreview> {
         ),
       ),
     );
-  }
-
-  String _assetName(RankedTier t) {
-    switch (t) {
-      case RankedTier.hierro:
-        return 'hierro';
-      case RankedTier.bronce:
-        return 'bronce';
-      case RankedTier.plata:
-        return 'plata';
-      case RankedTier.oro:
-        return 'oro';
-      case RankedTier.platino:
-        return 'platino';
-      case RankedTier.diamante:
-        return 'diamante';
-      case RankedTier.inmortal:
-        return 'inmortal';
-    }
-  }
-
-  /// Hierro y Plata son colores grisáceos: necesitan más alpha en el aura para
-  /// no perderse contra el fondo dark.
-  bool _isLowLuminanceTier(RankedTier t) =>
-      t == RankedTier.hierro || t == RankedTier.plata;
-
-  Color _tierColor(RankedTier t) {
-    switch (t) {
-      case RankedTier.hierro:
-        return const Color(0xFF7A7A7A);
-      case RankedTier.bronce:
-        return const Color(0xFFB87333);
-      case RankedTier.plata:
-        return const Color(0xFFA0A8B0);
-      case RankedTier.oro:
-        return const Color(0xFFE2B23B);
-      case RankedTier.platino:
-        return const Color(0xFF4FC3D8);
-      case RankedTier.diamante:
-        return const Color(0xFF6A8DFF);
-      case RankedTier.inmortal:
-        return const Color(0xFFB14CFF);
-    }
   }
 }

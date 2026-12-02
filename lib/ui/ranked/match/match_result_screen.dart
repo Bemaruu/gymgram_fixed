@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
@@ -25,11 +23,7 @@ class MatchResultScreen extends StatefulWidget {
   State<MatchResultScreen> createState() => _MatchResultScreenState();
 }
 
-class _MatchResultScreenState extends State<MatchResultScreen>
-    with TickerProviderStateMixin {
-  late final AnimationController _raysCtrl;
-  late final AnimationController _glowCtrl;
-  late final AnimationController _bgCtrl;
+class _MatchResultScreenState extends State<MatchResultScreen> {
 
   bool get _iWon =>
       widget.state.match.winnerId != null &&
@@ -53,19 +47,6 @@ class _MatchResultScreenState extends State<MatchResultScreen>
   @override
   void initState() {
     super.initState();
-    _raysCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 2200),
-    )..forward();
-    _bgCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1400),
-    )..forward();
-    _glowCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1800),
-    )..repeat(reverse: true);
-
     // Secuencia de haptics tipo cinemática.
     HapticFeedback.mediumImpact();
     Future.delayed(const Duration(milliseconds: 600), () {
@@ -84,106 +65,42 @@ class _MatchResultScreenState extends State<MatchResultScreen>
   }
 
   @override
-  void dispose() {
-    _raysCtrl.dispose();
-    _glowCtrl.dispose();
-    _bgCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     final won = _iWon;
     final abandoned = widget.state.match.status == MatchStatus.abandoned;
     final size = MediaQuery.of(context).size;
-    final accent = won ? AppColors.gold : AppColors.danger;
 
     return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          // Fondo oscuro animado.
-          AnimatedBuilder(
-            animation: _bgCtrl,
-            builder: (_, __) {
-              final t = Curves.easeOutCubic.transform(_bgCtrl.value);
-              return Container(
-                decoration: BoxDecoration(
-                  gradient: RadialGradient(
-                    center: Alignment.center,
-                    radius: 1.2,
-                    colors: [
-                      accent.withValues(alpha: 0.18 * t),
-                      Colors.black,
-                    ],
-                  ),
-                ),
-              );
-            },
+      backgroundColor: AppColors.darkSurface,
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          physics: const ClampingScrollPhysics(),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(height: size.height * 0.04),
+              _buildHero(won, abandoned),
+              const SizedBox(height: 20),
+              _buildScoreboard(won),
+              const SizedBox(height: 24),
+              _buildRpCinematic(won),
+              const SizedBox(height: 28),
+              _sectionTitle('Resumen del duelo')
+                  .animate()
+                  .fadeIn(delay: 2800.ms, duration: 400.ms)
+                  .slideX(begin: -0.1, end: 0),
+              const SizedBox(height: 12),
+              ..._buildRecap(),
+              const SizedBox(height: 28),
+              _buildActions(context)
+                  .animate()
+                  .fadeIn(delay: 3600.ms, duration: 500.ms)
+                  .slideY(begin: 0.3, end: 0),
+              const SizedBox(height: 24),
+            ],
           ),
-          // Rayos radiales (CustomPainter).
-          Positioned.fill(
-            child: AnimatedBuilder(
-              animation: Listenable.merge([_raysCtrl, _glowCtrl]),
-              builder: (_, __) {
-                return CustomPaint(
-                  painter: _RaysPainter(
-                    progress: Curves.easeOutCubic.transform(_raysCtrl.value),
-                    pulse: _glowCtrl.value,
-                    color: accent,
-                    intensity: won ? 1.0 : 0.55,
-                  ),
-                );
-              },
-            ),
-          ),
-          // Partículas de chispas en victoria.
-          if (won)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: AnimatedBuilder(
-                  animation: _raysCtrl,
-                  builder: (_, __) => CustomPaint(
-                    painter: _SparksPainter(
-                      progress: _raysCtrl.value,
-                      seed: widget.state.match.id.hashCode,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          // Contenido scrollable.
-          SafeArea(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              physics: const ClampingScrollPhysics(),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SizedBox(height: size.height * 0.04),
-                  _buildHero(won, abandoned),
-                  const SizedBox(height: 20),
-                  _buildScoreboard(won),
-                  const SizedBox(height: 24),
-                  _buildRpCinematic(won),
-                  const SizedBox(height: 28),
-                  _sectionTitle('Resumen del duelo')
-                      .animate()
-                      .fadeIn(delay: 2800.ms, duration: 400.ms)
-                      .slideX(begin: -0.1, end: 0),
-                  const SizedBox(height: 12),
-                  ..._buildRecap(),
-                  const SizedBox(height: 28),
-                  _buildActions(context)
-                      .animate()
-                      .fadeIn(delay: 3600.ms, duration: 500.ms)
-                      .slideY(begin: 0.3, end: 0),
-                  const SizedBox(height: 24),
-                ],
-              ),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -191,27 +108,8 @@ class _MatchResultScreenState extends State<MatchResultScreen>
   Widget _buildHero(bool won, bool abandoned) {
     return Column(
       children: [
-        // Icono con glow pulsante.
-        AnimatedBuilder(
-          animation: _glowCtrl,
-          builder: (_, child) {
-            final pulse = 0.55 + 0.45 * _glowCtrl.value;
-            return Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                boxShadow: [
-                  BoxShadow(
-                    color: (won ? AppColors.gold : AppColors.danger)
-                        .withValues(alpha: 0.55 * pulse),
-                    blurRadius: 50 * pulse,
-                    spreadRadius: 4 * pulse,
-                  ),
-                ],
-              ),
-              child: child,
-            );
-          },
+        Padding(
+          padding: const EdgeInsets.all(14),
           child: Icon(
             won ? PhosphorIconsFill.crown : PhosphorIconsFill.shield,
             size: 70,
@@ -228,35 +126,20 @@ class _MatchResultScreenState extends State<MatchResultScreen>
             .then()
             .shake(hz: won ? 3 : 0, offset: const Offset(2, 0), duration: 400.ms),
         const SizedBox(height: 14),
-        // Título VICTORIA / DERROTA con shimmer.
-        ShaderMask(
-          shaderCallback: (rect) => LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: won
-                ? [Colors.white, AppColors.gold, AppColors.accentOrange]
-                : [Colors.white70, Colors.white24],
-          ).createShader(rect),
-          child: Text(
-            won ? 'VICTORIA' : 'DERROTA',
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 44,
-              fontWeight: FontWeight.w900,
-              letterSpacing: 4,
-              height: 1,
-            ),
+        Text(
+          won ? 'VICTORIA' : 'DERROTA',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            color: won ? AppColors.ember100 : Colors.white,
+            fontSize: 44,
+            fontWeight: FontWeight.w900,
+            letterSpacing: 4,
+            height: 1,
           ),
         )
             .animate()
             .fadeIn(delay: 200.ms, duration: 500.ms)
-            .slideY(begin: 0.3, end: 0, curve: Curves.easeOutBack)
-            .then(delay: 100.ms)
-            .shimmer(
-              duration: 1400.ms,
-              color: won ? AppColors.gold : Colors.white,
-            ),
+            .slideY(begin: 0.3, end: 0, curve: Curves.easeOutCubic),
         const SizedBox(height: 6),
         Text(
           abandoned
@@ -305,14 +188,6 @@ class _MatchResultScreenState extends State<MatchResultScreen>
           color: color,
           fontSize: emphasis ? 44 : 36,
           fontWeight: FontWeight.w900,
-          shadows: emphasis
-              ? [
-                  Shadow(
-                    color: color.withValues(alpha: 0.6),
-                    blurRadius: 16,
-                  ),
-                ]
-              : null,
         ),
       ),
     );
@@ -338,13 +213,6 @@ class _MatchResultScreenState extends State<MatchResultScreen>
         ),
         borderRadius: BorderRadius.circular(22),
         border: Border.all(color: color.withValues(alpha: 0.55), width: 1.5),
-        boxShadow: [
-          BoxShadow(
-            color: color.withValues(alpha: 0.35),
-            blurRadius: 24,
-            spreadRadius: 1,
-          ),
-        ],
       ),
       child: Column(
         children: [
@@ -358,71 +226,46 @@ class _MatchResultScreenState extends State<MatchResultScreen>
             ),
           ).animate().fadeIn(delay: 1700.ms, duration: 300.ms),
           const SizedBox(height: 8),
-          // Counter cinemático del delta.
-          AnimatedBuilder(
-            animation: _glowCtrl,
-            builder: (_, child) {
-              final pulse = 0.6 + 0.4 * _glowCtrl.value;
-              return Container(
-                decoration: BoxDecoration(
-                  boxShadow: [
-                    BoxShadow(
-                      color: color.withValues(alpha: 0.6 * pulse),
-                      blurRadius: 40 * pulse,
-                      spreadRadius: 2,
-                    ),
-                  ],
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Text(
+                sign,
+                style: TextStyle(
+                  color: color,
+                  fontSize: 56,
+                  fontWeight: FontWeight.w900,
+                  height: 1,
                 ),
-                child: child,
-              );
-            },
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Text(
-                  sign,
+              ),
+              TweenAnimationBuilder<double>(
+                tween: Tween(begin: 0, end: absDelta.toDouble()),
+                duration: const Duration(milliseconds: 1400),
+                curve: Curves.easeOutCubic,
+                builder: (_, v, __) => Text(
+                  v.round().toString(),
                   style: TextStyle(
                     color: color,
-                    fontSize: 56,
+                    fontSize: 72,
                     fontWeight: FontWeight.w900,
                     height: 1,
                   ),
                 ),
-                TweenAnimationBuilder<double>(
-                  tween: Tween(begin: 0, end: absDelta.toDouble()),
-                  duration: const Duration(milliseconds: 1400),
-                  curve: Curves.easeOutCubic,
-                  builder: (_, v, __) => Text(
-                    v.round().toString(),
-                    style: TextStyle(
-                      color: color,
-                      fontSize: 72,
-                      fontWeight: FontWeight.w900,
-                      height: 1,
-                      shadows: [
-                        Shadow(
-                          color: color.withValues(alpha: 0.8),
-                          blurRadius: 22,
-                        ),
-                      ],
-                    ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(left: 8, bottom: 8),
+                child: Text(
+                  'RP',
+                  style: TextStyle(
+                    color: color.withValues(alpha: 0.85),
+                    fontSize: 22,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: 1,
                   ),
                 ),
-                Padding(
-                  padding: const EdgeInsets.only(left: 8, bottom: 8),
-                  child: Text(
-                    'RP',
-                    style: TextStyle(
-                      color: color.withValues(alpha: 0.85),
-                      fontSize: 22,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 1,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
           const SizedBox(height: 10),
           Text(
@@ -639,105 +482,3 @@ class _MatchResultScreenState extends State<MatchResultScreen>
 }
 
 /// Rayos radiales que se expanden desde el centro (sunburst).
-class _RaysPainter extends CustomPainter {
-  final double progress; // 0..1 expansión inicial
-  final double pulse; // 0..1 pulso continuo
-  final Color color;
-  final double intensity;
-
-  _RaysPainter({
-    required this.progress,
-    required this.pulse,
-    required this.color,
-    required this.intensity,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (progress <= 0) return;
-    final center = Offset(size.width / 2, size.height * 0.30);
-    final maxR = size.longestSide * 1.2;
-    final rays = 18;
-
-    final basePaint = Paint()
-      ..blendMode = BlendMode.plus
-      ..color = color.withValues(
-        alpha: 0.18 * progress * intensity * (0.7 + 0.3 * pulse),
-      );
-
-    canvas.save();
-    canvas.translate(center.dx, center.dy);
-    final rot = pulse * 0.18; // rotación lenta
-    canvas.rotate(rot);
-    for (var i = 0; i < rays; i++) {
-      final a = (i / rays) * math.pi * 2;
-      final width = 22.0 + 8 * math.sin(i * 1.3 + pulse * 6);
-      final path = Path()
-        ..moveTo(0, 0)
-        ..lineTo(
-          math.cos(a - 0.04) * maxR * progress,
-          math.sin(a - 0.04) * maxR * progress,
-        )
-        ..lineTo(
-          math.cos(a + 0.04) * maxR * progress,
-          math.sin(a + 0.04) * maxR * progress,
-        )
-        ..close();
-      basePaint.strokeWidth = width;
-      canvas.drawPath(path, basePaint);
-    }
-    canvas.restore();
-
-    // Halo central.
-    final halo = Paint()
-      ..shader = RadialGradient(
-        colors: [
-          color.withValues(alpha: 0.55 * progress * intensity),
-          color.withValues(alpha: 0),
-        ],
-      ).createShader(Rect.fromCircle(center: center, radius: maxR * 0.5));
-    canvas.drawCircle(center, maxR * 0.5 * progress, halo);
-  }
-
-  @override
-  bool shouldRepaint(covariant _RaysPainter old) =>
-      old.progress != progress ||
-      old.pulse != pulse ||
-      old.color != color ||
-      old.intensity != intensity;
-}
-
-/// Chispas doradas que vuelan en victoria.
-class _SparksPainter extends CustomPainter {
-  final double progress; // 0..1
-  final int seed;
-
-  _SparksPainter({required this.progress, required this.seed});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (progress <= 0) return;
-    final rnd = math.Random(seed);
-    final center = Offset(size.width / 2, size.height * 0.30);
-    final count = 28;
-    final t = Curves.easeOutCubic.transform(progress);
-
-    for (var i = 0; i < count; i++) {
-      final a = rnd.nextDouble() * math.pi * 2;
-      final dist = (80 + rnd.nextDouble() * 260) * t;
-      final dx = center.dx + math.cos(a) * dist;
-      final dy = center.dy + math.sin(a) * dist + (40 * t * t);
-      final r = 2.0 + rnd.nextDouble() * 2.5;
-      final alpha = (1 - t).clamp(0.0, 1.0);
-      final paint = Paint()
-        ..color = (rnd.nextBool() ? AppColors.gold : AppColors.accentOrange)
-            .withValues(alpha: alpha)
-        ..blendMode = BlendMode.plus;
-      canvas.drawCircle(Offset(dx, dy), r, paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _SparksPainter old) =>
-      old.progress != progress || old.seed != seed;
-}

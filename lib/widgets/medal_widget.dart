@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import '../core/app_colors.dart';
 import '../models/badge_model.dart';
 
 /// Widget circular de medalla. Muestra la imagen PNG del asset o un ícono
@@ -32,14 +31,14 @@ class MedalWidget extends StatelessWidget {
           if (showLabel) ...[
             const SizedBox(height: 5),
             SizedBox(
-              width: size + 8,
+              width: size + 4,
               child: Text(
                 badge.medalName,
                 textAlign: TextAlign.center,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: isEarned ? Colors.white : Colors.white38,
+                  color: isEarned ? Colors.white : Colors.white60,
                   fontSize: 10,
                   fontWeight: FontWeight.w600,
                   height: 1.2,
@@ -54,62 +53,24 @@ class MedalWidget extends StatelessWidget {
   }
 
   Widget _buildCircle(Color rankColor) {
-    final inner = Container(
+    return Container(
       width: size,
       height: size,
-      decoration: BoxDecoration(
+      decoration: const BoxDecoration(
         shape: BoxShape.circle,
-        gradient: RadialGradient(
-          center: const Alignment(-0.3, -0.3),
-          colors: isEarned
-              ? [
-                  rankColor.withValues(alpha: 0.35),
-                  const Color(0xFF0A0A14),
-                ]
-              : [
-                  Colors.grey.shade800,
-                  Colors.grey.shade900,
-                ],
-        ),
+        color: Color(0xFF131927),
+      ),
+      foregroundDecoration: BoxDecoration(
+        shape: BoxShape.circle,
         border: Border.all(
-          color: isEarned
-              ? rankColor.withValues(alpha: 0.9)
-              : Colors.grey.shade700,
-          width: size > 50 ? 2.5 : 1.5,
+          color: isEarned ? rankColor.withValues(alpha: 0.5) : Colors.white24,
         ),
-        boxShadow: isEarned
-            ? [
-                BoxShadow(
-                  color: AppColors.ember400.withValues(alpha: 0.35),
-                  blurRadius: size * 0.35,
-                  spreadRadius: size * 0.04,
-                ),
-              ]
-            : [],
       ),
       child: Stack(
-        alignment: Alignment.center,
-        children: [
-          _buildImage(rankColor),
-          if (!isEarned) _buildLockOverlay(),
-        ],
+        fit: StackFit.expand,
+        children: [_buildImage(rankColor), if (!isEarned) _buildLockOverlay()],
       ),
     );
-
-    if (isEarned) {
-      return Container(
-        width: size + 4,
-        height: size + 4,
-        padding: const EdgeInsets.all(2),
-        decoration: const BoxDecoration(
-          shape: BoxShape.circle,
-          gradient: AppColors.auroraGradient,
-        ),
-        child: inner,
-      );
-    }
-
-    return Opacity(opacity: 0.4, child: inner);
   }
 
   Widget _buildImage(Color rankColor) {
@@ -122,11 +83,12 @@ class MedalWidget extends StatelessWidget {
         fit: BoxFit.cover,
         color: isEarned ? null : Colors.grey.shade700,
         colorBlendMode: isEarned ? null : BlendMode.saturation,
-        errorBuilder: (_, __, ___) => Icon(
-          badge.rank.icon,
-          size: iconSize,
-          color: isEarned ? rankColor : Colors.grey.shade600,
-        ),
+        errorBuilder:
+            (_, __, ___) => Icon(
+              badge.rank.icon,
+              size: iconSize,
+              color: isEarned ? rankColor : Colors.grey.shade600,
+            ),
       ),
     );
   }
@@ -137,13 +99,9 @@ class MedalWidget extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        color: Colors.black.withValues(alpha: 0.55),
+        color: Colors.black.withValues(alpha: 0.67),
       ),
-      child: Icon(
-        Icons.lock,
-        size: size * 0.3,
-        color: Colors.white38,
-      ),
+      child: Icon(Icons.lock, size: size * 0.3, color: Colors.white60),
     );
   }
 }

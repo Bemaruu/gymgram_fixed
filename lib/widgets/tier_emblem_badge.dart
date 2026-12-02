@@ -3,19 +3,12 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../models/ranked_profile_model.dart';
 
-/// Emblema de tier reutilizable (SVG + aura RadialGradient).
-/// Extraído del patrón de premium_rank_preview.dart para uso compartido.
+/// Emblema SVG de rango para Competitivo.
 class TierEmblemBadge extends StatelessWidget {
   final RankedTier tier;
   final double size;
-  final bool animatedAura;
 
-  const TierEmblemBadge({
-    super.key,
-    required this.tier,
-    this.size = 56,
-    this.animatedAura = false,
-  });
+  const TierEmblemBadge({super.key, required this.tier, this.size = 56});
 
   static Color colorOf(RankedTier t) {
     switch (t) {
@@ -74,42 +67,16 @@ class TierEmblemBadge extends StatelessWidget {
     }
   }
 
-  /// Tiers de baja luminosidad (Hierro, Plata) necesitan boost de aura
-  /// para no perderse contra `darkSurface`.
-  static bool _isLowLuminance(RankedTier t) =>
-      t == RankedTier.hierro || t == RankedTier.plata;
-
   @override
   Widget build(BuildContext context) {
-    final color = colorOf(tier);
-    final boost = _isLowLuminance(tier) ? 1.6 : 1.0;
-    return SizedBox(
-      width: size,
-      height: size,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          Container(
-            width: size,
-            height: size,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: RadialGradient(
-                colors: [
-                  color.withValues(alpha: (0.35 * boost).clamp(0.0, 1.0)),
-                  color.withValues(alpha: (0.10 * boost).clamp(0.0, 1.0)),
-                  Colors.transparent,
-                ],
-                stops: const [0.0, 0.55, 1.0],
-              ),
-            ),
-          ),
-          SvgPicture.asset(
-            'assets/ranks/${assetName(tier)}.svg',
-            width: size * 0.84,
-            height: size * 0.84,
-          ),
-        ],
+    return SizedBox.square(
+      dimension: size,
+      child: Center(
+        child: SvgPicture.asset(
+          'assets/ranks/${assetName(tier)}.svg',
+          width: size * 0.86,
+          height: size * 0.86,
+        ),
       ),
     );
   }
