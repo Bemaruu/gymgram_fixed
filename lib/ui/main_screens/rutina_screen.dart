@@ -4,6 +4,7 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/app_colors.dart';
+import '../../models/ai_plan_response.dart';
 import '../../services/analytics_service.dart';
 import '../../services/exercise_service.dart';
 import '../../services/progression_service.dart';
@@ -19,6 +20,7 @@ import '../../widgets/routine_analysis_banner.dart';
 import '../../widgets/skeletons/routine_skeleton.dart';
 import '../ai_trainer/workout_feedback_prompt.dart';
 import '../ranked/set_logger_sheet.dart';
+import '../shared/daily_dashboard.dart';
 import '../shared/first_use_disclaimer_modal.dart';
 import 'exercise_search_sheet.dart';
 
@@ -31,7 +33,6 @@ class RoutineScreen extends StatefulWidget {
 }
 
 class _RoutineScreenState extends State<RoutineScreen> {
-  static const _dayLabels = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
   static const _dayKeys = [
     'lunes',
     'martes',
@@ -89,6 +90,7 @@ class _RoutineScreenState extends State<RoutineScreen> {
   List<List<Map<String, dynamic>>>? _edgePlanByDay;
   bool _edgeFetched = false;
   bool _edgeLoading = false;
+  String? _edgePlanError;
 
   static const String _disclaimerText =
       'Plan generado por IA con fines orientativos. Consulta a un profesional para casos específicos.';
@@ -112,6 +114,9 @@ class _RoutineScreenState extends State<RoutineScreen> {
       setState(() {
         _selectedDayIndex = DateTime.now().weekday - 1;
         _isEditMode = false;
+        _edgePlanByDay = null;
+        _edgeFetched = false;
+        _edgePlanError = null;
       });
       _load();
     }
@@ -365,13 +370,15 @@ class _RoutineScreenState extends State<RoutineScreen> {
       return null;
     }
     if (_edgeFetched || _edgeLoading) return null;
-    _edgeLoading = true;
+    setState(() {
+      _edgeLoading = true;
+      _edgePlanError = null;
+    });
     try {
       final res = await Supabase.instance.client.functions.invoke(
         'generate-routine',
         body: {
           'days_per_week': totalDays,
-          'session_duration_min': 60,
         },
       );
 
@@ -403,13 +410,19 @@ class _RoutineScreenState extends State<RoutineScreen> {
       }
 
       final data = res.data;
-      if (data is! Map) {
+      final plan = readAiPlan(res.status, data);
+      if (data is! Map || plan == null) {
         _edgeFetched = true;
+        _edgePlanError = 'No pudimos preparar tu rutina.';
         return null;
       }
 
-      final plan = data['plan'];
-      final days = plan is Map ? (plan['days'] as List?) ?? const [] : const [];
+      final days = plan['days'];
+      if (days is! List) {
+        _edgeFetched = true;
+        _edgePlanError = 'No pudimos preparar tu rutina.';
+        return null;
+      }
 
       final byDay = <List<Map<String, dynamic>>>[];
       for (final d in days) {
@@ -421,13 +434,18 @@ class _RoutineScreenState extends State<RoutineScreen> {
           if (ex is! Map) continue;
           list.add({
             'name': ex['name']?.toString() ?? '',
-            'muscle_group': focus,
+            'muscle_group': ex['muscle_group']?.toString() ?? focus,
             'sets': (ex['sets'] as num?)?.toInt() ?? 3,
             'reps': ex['reps']?.toString() ?? '8-12',
             'rest_seconds': (ex['rest_seconds'] as num?)?.toInt() ?? 60,
           });
         }
         byDay.add(list);
+      }
+      if (byDay.length != totalDays || byDay.any((day) => day.isEmpty)) {
+        _edgeFetched = true;
+        _edgePlanError = 'La rutina no cubre todos tus días de entrenamiento.';
+        return null;
       }
       _edgePlanByDay = byDay;
       _edgeFetched = true;
@@ -449,17 +467,20 @@ class _RoutineScreenState extends State<RoutineScreen> {
         return byDay[positionInCycle];
       }
       return null;
-    } catch (e) {
-      debugPrint('generate-routine edge error: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'No pudimos generar tu rutina, intenta más tarde.',
-            ),
-          ),
-        );
-      }
+    } on FunctionException catch (error) {
+      final data = error.details;
+      _edgePlanError = switch (data is Map ? data['code'] : null) {
+        'routine_catalog_insufficient' =>
+          'No hay suficientes ejercicios compatibles con tu equipo y tus restricciones.',
+        'routine_plan_invalid' =>
+          'No encontramos una rutina que cumpliera tus días y duración.',
+        _ when error.status == 429 => 'Alcanzaste el límite de generación de IA.',
+        _ => 'No pudimos preparar tu rutina. Intenta más tarde.',
+      };
+      _edgeFetched = true;
+      return null;
+    } catch (_) {
+      _edgePlanError = 'No pudimos preparar tu rutina. Intenta más tarde.';
       _edgeFetched = true;
       return null;
     } finally {
@@ -528,10 +549,11 @@ class _RoutineScreenState extends State<RoutineScreen> {
   }
 
   Future<void> _checkArchivedForDay() async {
+    final selectedDay = _selectedDayIndex;
     try {
       final has = await RoutineService.instance
-          .hasArchivedRoutineForDay(_selectedDayIndex);
-      if (!mounted) return;
+          .hasArchivedRoutineForDay(selectedDay);
+      if (!mounted || selectedDay != _selectedDayIndex) return;
       setState(() => _hasArchivedForDay = has);
     } catch (_) {}
   }
@@ -539,6 +561,7 @@ class _RoutineScreenState extends State<RoutineScreen> {
   Future<void> _checkTodayCompleted() async {
     final uid = SupabaseService.instance.currentUserId;
     if (uid == null || _exercises.isEmpty) return;
+    final exercises = _exercises;
     try {
       final dateStr = _dayDateStr(_selectedDayIndex);
       final log = await SupabaseService.instance.client
@@ -556,7 +579,7 @@ class _RoutineScreenState extends State<RoutineScreen> {
       // Restauramos SOLO los checks que el usuario marco (persistidos local),
       // y luego los rankeables se reconfirman desde set_logs.
       final checkedNames = await _loadSimpleChecks(uid, dateStr);
-      if (!mounted) return;
+      if (!mounted || !identical(exercises, _exercises)) return;
       setState(() {
         _workoutLogId = logId;
         for (final e in _exercises) {
@@ -621,7 +644,7 @@ class _RoutineScreenState extends State<RoutineScreen> {
         if (name == null) continue;
         counts[name] = (counts[name] ?? 0) + 1;
       }
-      if (!mounted) return;
+      if (!mounted || _workoutLogId != workoutLogId) return;
       setState(() {
         _setCounts
           ..clear()
@@ -753,6 +776,7 @@ class _RoutineScreenState extends State<RoutineScreen> {
   }
 
   Future<void> _autoSavePersonal(List<Map<String, dynamic>> raw) async {
+    final dayIndex = _selectedDayIndex;
     const dayNames = [
       'Lunes', 'Martes', 'Miércoles', 'Jueves',
       'Viernes', 'Sábado', 'Domingo',
@@ -768,19 +792,19 @@ class _RoutineScreenState extends State<RoutineScreen> {
               })
           .toList();
       final newId = await RoutineService.instance.saveRoutine(
-        title: dayNames[_selectedDayIndex],
+        title: dayNames[dayIndex],
         goal: _goal,
         trainingLocation: _location,
-        dayOfWeek: _selectedDayIndex,
+        dayOfWeek: dayIndex,
         exercises: exerciseMaps,
       );
       if (!mounted) return;
       setState(() {
-        _savedRoutineId = newId;
-        _savedRoutines.removeWhere((r) => r['day_of_week'] == _selectedDayIndex);
+        if (_selectedDayIndex == dayIndex) _savedRoutineId = newId;
+        _savedRoutines.removeWhere((r) => r['day_of_week'] == dayIndex);
         _savedRoutines.add({
           'id': newId,
-          'day_of_week': _selectedDayIndex,
+          'day_of_week': dayIndex,
           'routine_exercises': exerciseMaps,
         });
       });
@@ -789,16 +813,23 @@ class _RoutineScreenState extends State<RoutineScreen> {
     }
   }
 
-  void _selectDay(int index) {
+  Future<void> _selectDay(int index) async {
+    if (index == _selectedDayIndex) return;
     // Cualquier día es seleccionable, incluido un día de descanso: el usuario
     // puede querer agregar su propia rutina ahí. Si el día no tiene rutina,
     // _generateExercises deja la pantalla vacía con la opción de crear una.
     setState(() {
       _selectedDayIndex = index;
       _isEditMode = false;
+      _exercises = [];
+      _workoutLogId = null;
+      _hasArchivedForDay = false;
+      _setCounts.clear();
+      _rankableMatches.clear();
+      _progression.clear();
     });
-    _generateExercises();
-    _checkTodayCompleted();
+    await _generateExercises();
+    if (mounted && _selectedDayIndex == index) _checkTodayCompleted();
   }
 
   void _startEditingEmptyDay() {
@@ -1056,14 +1087,14 @@ class _RoutineScreenState extends State<RoutineScreen> {
   }
 
   Widget _exerciseIconFallback() => Container(
-        width: 48,
-        height: 48,
-        decoration: BoxDecoration(
-          color: const Color(0xFF00BFFF).withValues(alpha: 0.12),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: const Icon(PhosphorIconsRegular.barbell, color: Color(0xFF00BFFF)),
-      );
+    width: 48,
+    height: 48,
+    decoration: BoxDecoration(
+      color: const Color(0xFF00BFFF).withValues(alpha: 0.12),
+      borderRadius: BorderRadius.circular(12),
+    ),
+    child: const Icon(PhosphorIconsRegular.barbell, color: Color(0xFF00BFFF)),
+  );
 
   Widget _buildExerciseCard(
     _Exercise e, {
@@ -1075,180 +1106,186 @@ class _RoutineScreenState extends State<RoutineScreen> {
     final overlay = _progression[e.name];
     final effectiveSets = overlay?.sets ?? e.sets;
     final effectiveReps = overlay?.repsLabel ?? e.reps;
-    return Container(
+    final checked = !editMode && e.isChecked;
+    return AnimatedContainer(
       key: key,
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(14),
+      duration: dashboardMotion(context, 180),
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: editMode
-            ? Colors.grey[100]
-            : (e.isChecked ? Colors.green[50] : Colors.grey[100]),
-        borderRadius: BorderRadius.circular(16),
-        border: editMode
-            ? Border.all(color: const Color(0xFF00BFFF), width: 1.5)
-            : (e.isChecked ? Border.all(color: Colors.green.shade300) : null),
-        boxShadow: editMode
-            ? [
-                BoxShadow(
-                  color: const Color(0xFF00BFFF).withValues(alpha: 0.08),
-                  blurRadius: 8,
-                  offset: const Offset(0, 2),
-                ),
-              ]
-            : null,
+        color: checked ? const Color(0xFFEAF7F1) : Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: checked ? const Color(0xFFB4DDCD) : dashboardBorder,
+        ),
       ),
       child: Row(
         children: [
           if (editMode)
-            const Padding(
-              padding: EdgeInsets.only(right: 8),
-              child: Icon(PhosphorIconsRegular.dotsSixVertical, color: Colors.black38, size: 24),
+            ReorderableDragStartListener(
+              index: _exercises.indexOf(e),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+                child: Icon(
+                  PhosphorIconsRegular.dotsSixVertical,
+                  color: dashboardMuted,
+                  size: 22,
+                ),
+              ),
             ),
           (e.mediaUrl != null && e.mediaUrl!.isNotEmpty)
               ? GestureDetector(
-                  onTap: () => _showImagePreview(e.mediaUrl!, e.name),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
-                    child: CachedNetworkImage(
-                      imageUrl: e.mediaUrl!,
-                      width: 48,
-                      height: 48,
-                      fit: BoxFit.cover,
-                      placeholder: (_, __) => _exerciseIconFallback(),
-                      errorWidget: (_, __, ___) => _exerciseIconFallback(),
-                    ),
+                onTap: () => _showImagePreview(e.mediaUrl!, e.name),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: CachedNetworkImage(
+                    imageUrl: e.mediaUrl!,
+                    width: 48,
+                    height: 48,
+                    fit: BoxFit.cover,
+                    placeholder: (_, __) => _exerciseIconFallback(),
+                    errorWidget: (_, __, ___) => _exerciseIconFallback(),
                   ),
-                )
+                ),
+              )
               : _exerciseIconFallback(),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Flexible(
-                      child: Text(
-                        e.name,
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.bold,
-                          decoration: (!editMode && e.isChecked)
-                              ? TextDecoration.lineThrough
-                              : null,
-                          color: (!editMode && e.isChecked)
-                              ? Colors.black45
-                              : Colors.black,
-                        ),
-                      ),
-                    ),
-                    if (!editMode && rankable) ...[
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppColors.accentOrange
-                              .withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              PhosphorIconsBold.medal,
-                              size: 12,
-                              color: AppColors.accentOrange,
-                            ),
-                            SizedBox(width: 3),
-                            Text(
-                              'Ranked',
-                              style: TextStyle(
-                                color: AppColors.accentOrange,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                    if (!editMode && overlay != null && overlay.hasNudge) ...[
-                      const SizedBox(width: 6),
-                      ProgressionNudgeChip(
-                        nudgeType: overlay.nudgeType!,
-                        nudgeMessage: overlay.nudgeMessage!,
-                      ),
-                    ],
-                  ],
+                Text(
+                  e.name,
+                  style: const TextStyle(
+                    color: dashboardInk,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                  ),
                 ),
-                const SizedBox(height: 2),
+                const SizedBox(height: 3),
                 Text(
                   e.muscleGroup,
                   style: const TextStyle(
-                    color: Color(0xFF00BFFF),
+                    color: dashboardBlue,
+                    fontWeight: FontWeight.w600,
                     fontSize: 12,
                   ),
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 3),
                 Text(
-                  '$effectiveSets series x $effectiveReps  -  Descanso ${e.restSeconds}s',
-                  style: const TextStyle(color: Colors.black54, fontSize: 12),
+                  '$effectiveSets series × $effectiveReps · ${e.restSeconds} s de descanso',
+                  style: const TextStyle(color: dashboardMuted, fontSize: 12),
                 ),
+                if (!editMode && (rankable || (overlay?.hasNudge ?? false)))
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (!editMode && rankable) ...[
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.accentOrange.withValues(
+                                alpha: 0.12,
+                              ),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  PhosphorIconsBold.medal,
+                                  size: 12,
+                                  color: AppColors.accentOrange,
+                                ),
+                                SizedBox(width: 3),
+                                Text(
+                                  'Ranked',
+                                  style: TextStyle(
+                                    color: AppColors.accentOrange,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        if (!editMode &&
+                            overlay != null &&
+                            overlay.hasNudge) ...[
+                          ProgressionNudgeChip(
+                            nudgeType: overlay.nudgeType!,
+                            nudgeMessage: overlay.nudgeMessage!,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 if (!editMode && rankable) ...[
                   const SizedBox(height: 4),
-                  Builder(builder: (_) {
-                    final count = _setCounts[e.name] ?? 0;
-                    if (count > 0) {
-                      return Row(
-                        children: [
-                          const Icon(
-                            PhosphorIconsFill.barbell,
-                            size: 12,
-                            color: Color(0xFF00BFFF),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '$count set${count == 1 ? '' : 's'} registrado${count == 1 ? '' : 's'}',
-                            style: const TextStyle(
+                  Builder(
+                    builder: (_) {
+                      final count = _setCounts[e.name] ?? 0;
+                      if (count > 0) {
+                        return Row(
+                          children: [
+                            const Icon(
+                              PhosphorIconsFill.barbell,
+                              size: 12,
                               color: Color(0xFF00BFFF),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                '$count set${count == 1 ? '' : 's'} registrado${count == 1 ? '' : 's'}',
+                                style: const TextStyle(
+                                  color: Color(0xFF00BFFF),
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                      }
+                      return const Row(
+                        children: [
+                          Icon(
+                            PhosphorIconsRegular.handTap,
+                            size: 12,
+                            color: Colors.black38,
+                          ),
+                          SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              'Toca para registrar peso y reps',
+                              style: TextStyle(
+                                color: Colors.black38,
+                                fontSize: 11,
+                                fontStyle: FontStyle.italic,
+                              ),
                             ),
                           ),
                         ],
                       );
-                    }
-                    return const Row(
-                      children: [
-                        Icon(
-                          PhosphorIconsRegular.handTap,
-                          size: 12,
-                          color: Colors.black38,
-                        ),
-                        SizedBox(width: 4),
-                        Text(
-                          'Toca para registrar peso y reps',
-                          style: TextStyle(
-                            color: Colors.black38,
-                            fontSize: 11,
-                            fontStyle: FontStyle.italic,
-                          ),
-                        ),
-                      ],
-                    );
-                  }),
+                    },
+                  ),
                 ],
                 if (editMode) ...[
                   const SizedBox(height: 4),
                   TextButton.icon(
-                    onPressed: () => _openExerciseSearch(
-                      preselectedMuscle: e.muscleGroup,
-                      replaceIndex: _exercises.indexOf(e),
-                    ),
+                    onPressed:
+                        () => _openExerciseSearch(
+                          preselectedMuscle: e.muscleGroup,
+                          replaceIndex: _exercises.indexOf(e),
+                        ),
                     icon: const Icon(
                       PhosphorIconsRegular.arrowsLeftRight,
                       size: 16,
@@ -1285,7 +1322,7 @@ class _RoutineScreenState extends State<RoutineScreen> {
               e.isChecked
                   ? PhosphorIconsFill.checkCircle
                   : PhosphorIconsRegular.circle,
-              color: e.isChecked ? Colors.green : Colors.grey,
+              color: checked ? const Color(0xFF168058) : dashboardMuted,
             ),
         ],
       ),
@@ -1293,34 +1330,38 @@ class _RoutineScreenState extends State<RoutineScreen> {
   }
 
   Widget _buildNormalList() {
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      itemCount: _exercises.length + 2,
-      itemBuilder: (context, i) {
-        if (i == _exercises.length) return _buildCustomRoutineCta();
-        if (i == _exercises.length + 1) return _buildDisclaimerFooter();
-        final e = _exercises[i];
-        final match = _rankableMatches[i];
-        return GestureDetector(
-          onTap: () {
-            if (match != null) {
-              _openSetLoggerFor(e, match);
-            } else {
-              _toggleSimpleExercise(e);
-            }
-          },
-          child: _buildExerciseCard(
-            e,
-            editMode: false,
-            rankable: match != null,
-          ),
-        );
-      },
+    return SliverPadding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      sliver: SliverList.builder(
+        itemCount: _exercises.length + 2,
+        itemBuilder: (context, i) {
+          if (i == _exercises.length) return _buildCustomRoutineCta();
+          if (i == _exercises.length + 1) return _buildDisclaimerFooter();
+          final e = _exercises[i];
+          final match = _rankableMatches[i];
+          return GestureDetector(
+            onTap: () {
+              if (match != null) {
+                _openSetLoggerFor(e, match);
+              } else {
+                _toggleSimpleExercise(e);
+              }
+            },
+            child: _buildExerciseCard(
+              e,
+              editMode: false,
+              rankable: match != null,
+            ),
+          );
+        },
+      ),
     );
   }
 
   Widget _buildEditList() {
     return ReorderableListView.builder(
+      buildDefaultDragHandles: false,
+      header: _requiresMedicalClearance ? _buildMedicalInfoBanner() : null,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       itemCount: _exercises.length + 2,
       onReorder: (oldIndex, newIndex) {
@@ -1380,415 +1421,366 @@ class _RoutineScreenState extends State<RoutineScreen> {
           );
         }
         final e = _exercises[i];
-        return _buildExerciseCard(
-          e,
-          editMode: true,
-          key: ValueKey(e.name + i.toString()),
-        );
+        return _buildExerciseCard(e, editMode: true, key: ObjectKey(e));
       },
     );
   }
 
   Widget _buildCustomRoutineCta() {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 0, vertical: 8),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF00BFFF).withValues(alpha: 0.06),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: const Color(0xFF00BFFF).withValues(alpha: 0.30),
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: OutlinedButton.icon(
+        onPressed: () async {
+          final created = await Navigator.pushNamed(
+            context,
+            '/create-routine',
+            arguments: {
+              'selectedDay': _selectedDayIndex,
+              'availableDays': _availableDays,
+            },
+          );
+          if (created == true && mounted) _load();
+        },
+        style: OutlinedButton.styleFrom(
+          foregroundColor: dashboardBlue,
+          backgroundColor: Colors.white,
+          side: const BorderSide(color: dashboardBorder),
+          minimumSize: const Size(0, 52),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
         ),
-      ),
-      child: Row(
-        children: [
-          const Icon(
-            PhosphorIconsRegular.star,
-            color: Color(0xFF00BFFF),
-            size: 18,
-          ),
-          const SizedBox(width: 10),
-          const Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Tienes tu propio programa?',
-                  style: TextStyle(fontSize: 13, color: Colors.black54),
-                ),
-                Text(
-                  'Crea tu rutina personalizada',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          TextButton(
-            onPressed: () async {
-                final created = await Navigator.pushNamed(
-                  context,
-                  '/create-routine',
-                  arguments: {
-                    'selectedDay': _selectedDayIndex,
-                    'availableDays': _availableDays,
-                  },
-                );
-                if (created == true) _load();
-              },
-            child: const Text(
-              'Crear ->',
-              style: TextStyle(
-                color: Color(0xFF00BFFF),
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
-        ],
+        icon: const Icon(PhosphorIconsRegular.plus, size: 19),
+        label: const Text('Crear rutina personalizada'),
       ),
     );
   }
 
-  Widget _buildDaySelector() {
-    final now = DateTime.now();
-    final todayIndex = now.weekday - 1;
+  Widget _buildWorkoutSummary() {
+    final total = _exercises.length;
+    final completed = _completed;
 
     return Container(
-      color: Colors.white,
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-      margin: const EdgeInsets.only(bottom: 4),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: List.generate(7, (i) {
-          final isSelected = i == _selectedDayIndex;
-          final isToday = i == todayIndex;
-          final isAvailable = _availableDays[i];
-
-          return GestureDetector(
-            onTap: () => _selectDay(i),
-            child: Column(
-              children: [
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 180),
-                  width: 40,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: isSelected
-                        ? const Color(0xFF00BFFF)
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(12),
-                    border: isToday && !isSelected
-                        ? Border.all(
-                            color: const Color(0xFF00BFFF), width: 1.5)
-                        : null,
-                  ),
-                  alignment: Alignment.center,
-                  child: Text(
-                    _dayLabels[i],
-                    style: TextStyle(
-                      color: isSelected
-                          ? Colors.white
-                          : isToday
-                              ? const Color(0xFF00BFFF)
-                              : isAvailable
-                                  ? Colors.black54
-                                  : Colors.orange.shade300,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 12,
-                    ),
+      padding: const EdgeInsets.all(20),
+      decoration: dashboardHeroDecoration(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                PhosphorIconsRegular.barbell,
+                color: dashboardCyan,
+                size: 19,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  DashboardWeek.days[_selectedDayIndex],
+                  style: const TextStyle(
+                    color: Color(0xFFBFDEEE),
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(height: 4),
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 180),
-                  width: 4,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: isToday && !isSelected
-                        ? const Color(0xFF00BFFF)
-                        : Colors.transparent,
+              ),
+              if (completed == total)
+                const Icon(
+                  PhosphorIconsFill.checkCircle,
+                  color: dashboardCyan,
+                  size: 22,
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text.rich(
+            TextSpan(
+              style: const TextStyle(color: Colors.white),
+              children: [
+                TextSpan(
+                  text: '$completed de $total',
+                  style: const TextStyle(
+                    fontSize: 32,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -1.3,
+                  ),
+                ),
+                const TextSpan(
+                  text: ' ejercicios completados',
+                  style: TextStyle(
+                    color: Color(0xFFBFDEEE),
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
                   ),
                 ),
               ],
             ),
-          );
-        }),
+          ),
+          const SizedBox(height: 14),
+          DashboardProgress(
+            value: completed / total,
+            color: dashboardCyan,
+            track: const Color(0xFF355069),
+          ),
+        ],
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_isLoading) {
-      // SmartAiLoading: muestra skeleton los primeros 2.5s; si la carga sigue
-      // (cache miss + IA generando), hace fade-in al AiPlanLoading con mensajes
-      // rotativos para que el usuario sepa que esta esperando una generacion IA.
-      return const Scaffold(
-        backgroundColor: Colors.white,
-        body: SafeArea(
-          child: SmartAiLoading(
-            kind: AiPlanKind.routine,
-            skeleton: RoutineSkeletonList(count: 2),
+    final canPop = Navigator.canPop(context);
+    final isBusy = _isLoggingWorkout || _isSaving || _isRestoring;
+    return Scaffold(
+      backgroundColor: dashboardBackground,
+      appBar: AppBar(
+        backgroundColor: dashboardBackground,
+        foregroundColor: dashboardInk,
+        surfaceTintColor: Colors.transparent,
+        scrolledUnderElevation: 0,
+        automaticallyImplyLeading: false,
+        leadingWidth: _isEditMode ? 88 : null,
+        leading:
+            _isEditMode
+                ? TextButton(
+                  onPressed:
+                      _isSaving
+                          ? null
+                          : () => setState(() => _isEditMode = false),
+                  child: const Text(
+                    'Cancelar',
+                    style: TextStyle(color: dashboardMuted),
+                  ),
+                )
+                : canPop
+                ? const BackButton()
+                : null,
+        centerTitle: _isEditMode,
+        title: Text(
+          _isEditMode ? 'Editar rutina' : 'Rutinas',
+          style: TextStyle(
+            fontSize: _isEditMode ? 17 : 26,
+            fontWeight: FontWeight.w800,
+            letterSpacing: -0.6,
           ),
         ),
-      );
-    }
-
-    return Scaffold(
-      backgroundColor: Colors.white,
-      appBar: _isEditMode
-          ? AppBar(
-              backgroundColor: Colors.white,
-              elevation: 0,
-              automaticallyImplyLeading: false,
-              leading: TextButton(
-                onPressed: () => setState(() => _isEditMode = false),
+        actions: [
+          if (_isEditMode)
+            if (_isSaving)
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 20),
+                child: SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: dashboardBlue,
+                    semanticsLabel: 'Guardando rutina',
+                  ),
+                ),
+              )
+            else
+              TextButton(
+                onPressed: _saveEdit,
                 child: const Text(
-                  'Cancelar',
-                  style: TextStyle(color: Colors.black54, fontSize: 14),
+                  'Guardar',
+                  style: TextStyle(
+                    color: dashboardBlue,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
-              title: const Text(
-                'Editando',
-                style: TextStyle(
-                  color: Colors.black54,
-                  fontSize: 17,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              centerTitle: true,
-              actions: [
-                _isSaving
-                    ? const Padding(
-                        padding: EdgeInsets.all(14),
-                        child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF00BFFF))),
-                      )
-                    : TextButton(
-                        onPressed: _saveEdit,
-                        child: const Text(
-                          'Guardar',
-                          style: TextStyle(
-                            color: Color(0xFF00BFFF),
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-              ],
-            )
-          : AppBar(
-              backgroundColor: Colors.white,
-              elevation: 0,
-              automaticallyImplyLeading: false,
-              leading: Navigator.canPop(context)
-                  ? IconButton(
-                      icon: const Icon(Icons.arrow_back_ios_new_rounded,
-                          color: Colors.black87, size: 20),
-                      onPressed: () => Navigator.pop(context),
-                    )
-                  : (_hasArchivedForDay
-                      ? (_isRestoring
-                          ? const Padding(
-                              padding: EdgeInsets.all(14),
-                              child: SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Color(0xFF00BFFF),
-                                ),
-                              ),
-                            )
-                          : IconButton(
-                              icon: const Icon(
-                                PhosphorIconsRegular.clockCounterClockwise,
-                                color: Color(0xFF00BFFF),
-                              ),
-                              tooltip: 'Volver a tu rutina anterior',
-                              onPressed: _restorePreviousRoutine,
-                            ))
-                      : null),
-              title: const Text(
-                'Rutina del Dia',
-                style: TextStyle(color: Colors.black),
-              ),
-              centerTitle: true,
-              actions: [
-                if (_hasArchivedForDay && Navigator.canPop(context))
-                  (_isRestoring
-                      ? const Padding(
-                          padding: EdgeInsets.all(14),
-                          child: SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Color(0xFF00BFFF),
-                            ),
+          if (!_isEditMode && !_isLoading) ...[
+            if (_hasArchivedForDay)
+              IconButton(
+                icon:
+                    _isRestoring
+                        ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: dashboardBlue,
                           ),
                         )
-                      : IconButton(
-                          icon: const Icon(
-                            PhosphorIconsRegular.clockCounterClockwise,
-                            color: Color(0xFF00BFFF),
-                          ),
-                          tooltip: 'Volver a tu rutina anterior',
-                          onPressed: _restorePreviousRoutine,
-                        )),
-                if (_exercises.isNotEmpty)
-                  IconButton(
-                    icon: const Icon(
-                      PhosphorIconsRegular.pencilSimple,
-                      color: Color(0xFF00BFFF),
-                    ),
-                    tooltip: 'Editar rutina',
-                    onPressed: () => setState(() => _isEditMode = true),
+                        : const Icon(
+                          PhosphorIconsRegular.clockCounterClockwise,
+                        ),
+                tooltip:
+                    _isRestoring
+                        ? 'Restaurando rutina'
+                        : 'Volver a tu rutina anterior',
+                onPressed: isBusy ? null : _restorePreviousRoutine,
+              ),
+            if (_exercises.isNotEmpty)
+              IconButton(
+                icon: const Icon(PhosphorIconsRegular.pencilSimple),
+                tooltip: 'Editar rutina',
+                onPressed:
+                    isBusy ? null : () => setState(() => _isEditMode = true),
+              ),
+          ],
+          const SizedBox(width: 8),
+        ],
+      ),
+      bottomNavigationBar:
+          !_isLoading && _savedRoutineId != null && !_isEditMode
+              ? DashboardActionDock(
+                child: FilledButton.icon(
+                  onPressed: isBusy ? null : _logWorkoutExecution,
+                  icon:
+                      _isLoggingWorkout
+                          ? const SizedBox.square(
+                            dimension: 17,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                          : const Icon(PhosphorIconsRegular.checks, size: 20),
+                  label: Text(
+                    _isLoggingWorkout
+                        ? 'Guardando entrenamiento'
+                        : 'Completar entrenamiento',
                   ),
-              ],
-            ),
-      body: Column(
-        children: [
-          _buildDaySelector(),
-
-          if (_requiresMedicalClearance) _buildMedicalInfoBanner(),
-
-          if (_availableDays.where((d) => d).length >= 6)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
+                  style: dashboardActionStyle(context),
                 ),
-                decoration: BoxDecoration(
-                  color: Colors.orange.shade50,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: Colors.orange.shade200),
-                ),
-                child: Row(
+              )
+              : null,
+      body:
+          _isLoading
+              ? const SmartAiLoading(
+                kind: AiPlanKind.routine,
+                skeleton: RoutineSkeletonList(count: 2),
+              )
+              : SafeArea(
+                top: false,
+                child: Column(
                   children: [
-                    Icon(
-                      PhosphorIconsRegular.warning,
-                      color: Colors.orange.shade700,
-                      size: 18,
-                    ),
-                    const SizedBox(width: 8),
-                    const Expanded(
-                      child: Text(
-                        'Recuerda incluir al menos 1 dia de descanso por semana para recuperarte.',
-                        style: TextStyle(fontSize: 12, color: Colors.black87),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
+                      child: DashboardWeek(
+                        selectedDay: _selectedDayIndex,
+                        trainingDays: _availableDays,
+                        onSelect: isBusy || _edgeLoading ? null : _selectDay,
                       ),
+                    ),
+                    Expanded(
+                      child:
+                          _edgeLoading && _exercises.isEmpty
+                              ? const SmartAiLoading(
+                                kind: AiPlanKind.routine,
+                                skeleton: RoutineSkeletonList(count: 2),
+                              )
+                              : DashboardReveal(
+                                key: ValueKey((
+                                  _selectedDayIndex,
+                                  _isEditMode,
+                                )),
+                                child:
+                                    _isEditMode
+                                        ? _buildEditList()
+                                        : _buildDayView(),
+                              ),
                     ),
                   ],
                 ),
               ),
-            ),
+    );
+  }
 
-          if (_exercises.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 20,
-                vertical: 10,
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '$_completed/${_exercises.length} ejercicios completados',
-                    style: const TextStyle(fontWeight: FontWeight.bold),
+  Widget _buildDayView() {
+    return CustomScrollView(
+      slivers: [
+        SliverList.list(
+          children: [
+            if (_requiresMedicalClearance) _buildMedicalInfoBanner(),
+
+            if (_availableDays.where((d) => d).length >= 6)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 6,
+                ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
                   ),
-                  const SizedBox(height: 6),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: LinearProgressIndicator(
-                      value: _exercises.isEmpty
-                          ? 0
-                          : _completed / _exercises.length,
-                      backgroundColor: Colors.grey[300],
-                      color: const Color(0xFF00BFFF),
-                      minHeight: 8,
-                    ),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.shade50,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.orange.shade200),
                   ),
-                ],
-              ),
-            ),
-
-          if (_isImportedRoutine &&
-              !_isEditMode &&
-              _exercises.isNotEmpty &&
-              !_analysisDismissedGlobal)
-            RoutineAnalysisBanner(
-              analysis: _routineAnalysis,
-              onAnalysisUpdated: (updated) async {
-                setState(() {
-                  _routineAnalysis = updated;
-                  // Un análisis nuevo deja sin efecto el dismiss global.
-                  _analysisDismissedGlobal = false;
-                  for (final r in _savedRoutines) {
-                    if (r['source'] == 'user_imported') {
-                      r['routine_analysis'] = updated;
-                    }
-                  }
-                });
-                final prefs = await SharedPreferences.getInstance();
-                await prefs.setBool(
-                    _prefsAnalysisDismissedGlobalKey, false);
-              },
-              onDismiss: () async {
-                setState(() => _analysisDismissedGlobal = true);
-                final prefs = await SharedPreferences.getInstance();
-                await prefs.setBool(
-                    _prefsAnalysisDismissedGlobalKey, true);
-              },
-            ),
-
-          Expanded(
-            child: _isEditMode
-                ? _buildEditList()
-                : _exercises.isEmpty
-                    ? _buildEmptyDayState()
-                    : _buildNormalList(),
-          ),
-
-          if (_savedRoutineId != null && !_isEditMode)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
-              child: SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  onPressed: _isLoggingWorkout ? null : _logWorkoutExecution,
-                  icon: _isLoggingWorkout
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ),
-                        )
-                      : const Icon(PhosphorIconsRegular.checks, size: 20),
-                  label: const Text(
-                    'Completar entrenamiento',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF00BFFF),
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    elevation: 0,
+                  child: Row(
+                    children: [
+                      Icon(
+                        PhosphorIconsRegular.warning,
+                        color: Colors.orange.shade700,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Incluye al menos un día de descanso por semana para recuperarte.',
+                          style: TextStyle(fontSize: 12, color: Colors.black87),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
-            ),
 
+            if (_exercises.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                child: _buildWorkoutSummary(),
+              ),
+            if (_isImportedRoutine &&
+                _exercises.isNotEmpty &&
+                !_analysisDismissedGlobal)
+              RoutineAnalysisBanner(
+                analysis: _routineAnalysis,
+                onAnalysisUpdated: (updated) async {
+                  setState(() {
+                    _routineAnalysis = updated;
+                    // Un análisis nuevo deja sin efecto el dismiss global.
+                    _analysisDismissedGlobal = false;
+                    for (final r in _savedRoutines) {
+                      if (r['source'] == 'user_imported') {
+                        r['routine_analysis'] = updated;
+                      }
+                    }
+                  });
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.setBool(_prefsAnalysisDismissedGlobalKey, false);
+                },
+                onDismiss: () async {
+                  setState(() => _analysisDismissedGlobal = true);
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.setBool(_prefsAnalysisDismissedGlobalKey, true);
+                },
+              ),
+          ],
+        ),
+        if (_exercises.isEmpty)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: _buildEmptyDayState(),
+          )
+        else ...[
+          const SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(18, 2, 18, 10),
+              child: Text(
+                'Ejercicios',
+                style: TextStyle(
+                  fontSize: 19,
+                  color: dashboardInk,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.3,
+                ),
+              ),
+            ),
+          ),
+          _buildNormalList(),
         ],
-      ),
+      ],
     );
   }
 
@@ -1796,7 +1788,7 @@ class _RoutineScreenState extends State<RoutineScreen> {
     final isRest = !_availableDays[_selectedDayIndex];
     return Center(
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 32),
+        padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1816,37 +1808,39 @@ class _RoutineScreenState extends State<RoutineScreen> {
             const SizedBox(height: 18),
             Text(
               isRest ? 'Día de descanso' : 'Sin ejercicios para este día',
+              textAlign: TextAlign.center,
               style: const TextStyle(
-                fontSize: 17,
+                fontSize: 22,
                 fontWeight: FontWeight.bold,
-                color: Colors.black87,
+                color: dashboardInk,
               ),
             ),
             const SizedBox(height: 8),
             Text(
               isRest
                   ? 'Aprovecha para recuperarte. Si quieres entrenar igual, crea tu rutina para este día.'
-                  : 'Crea tu rutina con los ejercicios que quieras.',
-              style: const TextStyle(fontSize: 14, color: Colors.black45),
+                  : _edgePlanError ?? 'Crea tu rutina con los ejercicios que quieras.',
+              style: const TextStyle(fontSize: 14, color: dashboardMuted),
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 24),
-            ElevatedButton.icon(
+            if (!isRest && _edgePlanError != null)
+              TextButton(
+                onPressed: () async {
+                  _edgeFetched = false;
+                  await _generateExercises();
+                  if (mounted) _checkTodayCompleted();
+                },
+                child: const Text('Reintentar plan con IA'),
+              ),
+            FilledButton.icon(
               onPressed: _startEditingEmptyDay,
               icon: const Icon(Icons.add, size: 20),
               label: const Text(
                 'Crear rutina para este día',
                 style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
               ),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF00BFFF),
-                foregroundColor: Colors.white,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14)),
-                elevation: 0,
-              ),
+              style: dashboardActionStyle(context),
             ),
           ],
         ),

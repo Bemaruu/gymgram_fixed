@@ -16,6 +16,7 @@ import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, OpenAIError } from '../_shared/openai.ts';
 import { profileContext, UserProfile } from '../_shared/prompts.ts';
 import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { planContextKey } from '../_shared/plan-context.ts';
 
 type ExerciseRow = {
   slug: string;
@@ -26,6 +27,7 @@ type ExerciseRow = {
   exercise_type: string;
   difficulty: 'principiante' | 'intermedio' | 'avanzado';
   contraindications?: string[] | null;
+  equipment?: string[] | null;
 };
 
 type PlanResponse = {
@@ -38,9 +40,43 @@ type PlanResponse = {
       sets: number;
       reps: string;
       rest_seconds: number;
+      muscle_group?: string;
     }>;
   }>;
 };
+
+function validateRoutine(plan: PlanResponse, days: number, minutes: number,
+  catalog: Map<string, ExerciseRow>, reducedVolume: boolean): PlanResponse | undefined {
+  if (!Array.isArray(plan?.days) || plan.days.length !== days ||
+      new Set(plan.days.map((day) => day?.day)).size !== days ||
+      plan.days.some((day) => !Number.isInteger(day?.day) || day.day < 1 || day.day > days)) {
+    return undefined;
+  }
+  const checked: PlanResponse['days'] = [];
+  for (const day of [...plan.days].sort((a, b) => a.day - b.day)) {
+    if (typeof day.focus !== 'string' || !day.focus.trim() ||
+        !Array.isArray(day.exercises) || day.exercises.length < 3 || day.exercises.length > 7) return;
+    const exercises: PlanResponse['days'][number]['exercises'] = [];
+    const seen = new Set<string>();
+    let seconds = 0;
+    for (const exercise of day.exercises) {
+      const item = catalog.get(exercise?.slug);
+      if (!item || seen.has(item.slug) ||
+          !Number.isInteger(exercise.sets) || exercise.sets < 1 || exercise.sets > (reducedVolume ? 3 : 4) ||
+          !Number.isInteger(exercise.rest_seconds) || exercise.rest_seconds < 15 || exercise.rest_seconds > 240 ||
+          typeof exercise.reps !== 'string' || !exercise.reps.trim() || exercise.reps.length > 30) return;
+      seen.add(item.slug);
+      seconds += exercise.sets * 45 + (exercise.sets - 1) * exercise.rest_seconds + 30;
+      exercises.push({
+        slug: item.slug, name: item.name_es, muscle_group: item.muscle_group_primary,
+        sets: exercise.sets, reps: exercise.reps, rest_seconds: exercise.rest_seconds,
+      });
+    }
+    if (seconds > minutes * 60) return;
+    checked.push({ day: day.day, focus: day.focus, exercises });
+  }
+  return { days: checked };
+}
 
 function mapLocation(loc?: string | null): 'gym' | 'home' {
   return (loc?.toUpperCase() === 'HOME') ? 'home' : 'gym';
@@ -127,47 +163,8 @@ serve(async (req) => {
 
   const supabase = serviceClient();
 
-  // Cache hit: si hay plan vigente para el usuario y los parametros piden son
-  // iguales a los del cache, devolver directo sin tocar Gemini ni el cap.
-  // El force_regenerate del body lo bypasea (boton "regenerar plan" futuro).
-  if (!body.force_regenerate) {
-    const { data: cached } = await supabase
-      .from('routine_plans')
-      .select('plan_json, days_per_week, session_duration_min, catalog_size, quality_flags')
-      .eq('user_id', user.id)
-      .maybeSingle();
-
-    if (cached) {
-      const cachedDays = cached.days_per_week as number;
-      const cachedSession = cached.session_duration_min as number;
-      const requestedDays = body.days_per_week;
-      const requestedSession = body.session_duration_min;
-      // Sirve el cache si los params NO fueron explicitamente distintos.
-      const daysMatch = requestedDays == null || requestedDays === cachedDays;
-      const sessionMatch =
-        requestedSession == null || requestedSession === cachedSession;
-      if (daysMatch && sessionMatch) {
-        return jsonResponse({
-          ok: true,
-          plan: cached.plan_json,
-          catalog_size: cached.catalog_size ?? null,
-          quality_flags: cached.quality_flags ?? null,
-          cached: true,
-        });
-      }
-    }
-  }
-
-  // Tope duro de costo IA (safety net mensual)
-  try {
-    await enforceMonthlyCap(supabase, user.id, 'generate-routine');
-  } catch (e) {
-    if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
-    throw e;
-  }
-
   // 1) Cargar perfil + onboarding
-  const { data: profile } = await supabase
+  const { data: profile, error: profileError } = await supabase
     .from('profiles')
     .select(
       'id, fitness_goal, training_location, weight, target_weight, age, gender, requires_medical_clearance, pregnancy_status, parq_answers',
@@ -175,9 +172,10 @@ serve(async (req) => {
     .eq('id', user.id)
     .maybeSingle();
 
+  if (profileError) return errorResponse('Could not read training profile', 503);
   if (!profile) return errorResponse('Profile not found', 404);
 
-  const { data: onboardingRows } = await supabase
+  const { data: onboardingRows, error: onboardingError } = await supabase
     .from('user_onboarding_data')
     .select(
       'training_level, experience_level, session_duration_minutes, available_days, equipment_available, injuries, routine_split_preference',
@@ -185,13 +183,14 @@ serve(async (req) => {
     .eq('user_id', user.id)
     .order('created_at', { ascending: false })
     .limit(1);
+  if (onboardingError) return errorResponse('Could not read training preferences', 503);
   const onboarding = onboardingRows?.[0];
 
   // Lesiones declaradas → restricción de seguridad para el prompt.
   const injuries = Array.isArray(onboarding?.injuries)
     ? (onboarding!.injuries as unknown[])
         .map((x) => `${x}`.trim())
-        .filter((s) => s.length > 0 && s.toLowerCase() !== 'ninguna')
+        .filter((s) => s.length > 0 && !['ninguna', 'none'].includes(s.toLowerCase()))
     : [];
   const injuriesClause = injuries.length > 0
     ? `\n\nIMPORTANTE (seguridad): el usuario reporta molestias o lesiones en: ${injuries.join(', ')}. EVITA ejercicios que carguen o estresen esas zonas; elige alternativas seguras de la lista y, si un grupo muscular no tiene alternativa segura, redúcelo o cámbialo.`
@@ -217,6 +216,12 @@ serve(async (req) => {
       ? (onboarding.available_days as unknown[]).length
       : null;
 
+  const requestedDays = inferredDays || (body.days_per_week ?? 3);
+  const sessionMinutes = onboarding?.session_duration_minutes ?? body.session_duration_min ?? 60;
+  if (!Number.isInteger(requestedDays) || requestedDays < 1 || requestedDays > 7 ||
+      !Number.isInteger(sessionMinutes) || sessionMinutes < 15 || sessionMinutes > 180) {
+    return errorResponse('Invalid training days or duration', 400);
+  }
   const userProfile: UserProfile = {
     id: profile.id,
     fitness_goal: profile.fitness_goal,
@@ -226,10 +231,8 @@ serve(async (req) => {
     weight: profile.weight,
     age: profile.age,
     gender: profile.gender,
-    training_days_per_week:
-      body.days_per_week ?? (inferredDays && inferredDays > 0 ? inferredDays : 3),
-    session_duration_min:
-      body.session_duration_min ?? onboarding?.session_duration_minutes ?? 60,
+    training_days_per_week: requestedDays,
+    session_duration_min: sessionMinutes,
   };
 
   // 2) Filtrar exercise_catalog por location y nivel
@@ -262,7 +265,7 @@ serve(async (req) => {
   let query = supabase
     .from('exercise_catalog')
     .select(
-      'slug, name_es, muscle_group_primary, muscle_group_secondary, location, exercise_type, difficulty, contraindications',
+      'slug, name_es, muscle_group_primary, muscle_group_secondary, location, exercise_type, difficulty, contraindications, equipment',
     )
     .eq('is_active', true)
     .in('location', [loc, 'both'])
@@ -273,8 +276,9 @@ serve(async (req) => {
     query = query.neq('exercise_type', 'explosivo');
   }
 
-  const { data: exercisesRaw } = await query;
+  const { data: exercisesRaw, error: catalogError } = await query;
 
+  if (catalogError) return errorResponse('Could not read exercise catalog', 503);
   // Filtrado de contraindicaciones en codigo (mas portable que .ov/.cd
   // entre versiones de supabase-js / PostgREST).
   let exercises = (exercisesRaw ?? []) as ExerciseRow[];
@@ -317,15 +321,8 @@ serve(async (req) => {
   const tokenOk = (raw: string): boolean => {
     const t = raw.toLowerCase().trim();
     if (!t) return true;
-    if (t.includes(' o ')) return t.split(' o ').some((s) => tokenOk(s));
-    const household = [
-      'cuerpo', 'colchoneta', 'silla', 'pared', 'toalla', 'botella', 'mochila',
-      'piso', 'suelo', 'espacio', 'escal', 'sofa', 'mesa', 'cuerda', 'banco',
-      'baston', 'musica', 'zapatill', 'ruta', 'cancha', 'marco', 'puerta',
-      'soporte', 'apoyo', 'pelota', 'balon', 'protecc', 'guantes', 'saco',
-      'traje', 'patines', 'raqueta', 'pala', 'segun', 'bicicleta', 'escaleras',
-    ];
-    if (household.some((h) => t.includes(h))) return true;
+    if (t.includes(' o ')) return t.split(' o ').some(tokenOk);
+    if (t.includes(' + ')) return t.split(' + ').every(tokenOk);
     if (t.includes('mancuern')) return cap.dumbbells;
     if (t.includes('kettlebell')) return cap.kettlebell || cap.dumbbells;
     if (t.includes('banda')) return cap.bands;
@@ -346,17 +343,36 @@ serve(async (req) => {
     if (t.includes('piscina') || t.includes('escalada') || t.includes('muro')) {
       return false; // requiere instalación específica
     }
-    return true; // desconocido → no sobre-filtrar
-  };
-  const equipOk = (e: ExerciseRow): boolean => {
-    const arr = (e as unknown as { equipment?: unknown }).equipment;
-    if (!Array.isArray(arr) || arr.length === 0) return true;
-    return arr.every((tok) => tokenOk(`${tok}`));
+    const household = /^(?:peso corporal|sin equipo|ninguno|colchoneta|silla|pared|toalla|botella(?: de agua)?|mochila|piso|suelo|escalera[s]?|sofa|mesa|espacio(?: libre)?)(?:|$)/;
+    return household.test(t.normalize('NFD').replace(/\p{M}/gu, ''));
   };
   if (!hasFullGym) {
-    const byEquip = exercises.filter(equipOk);
-    // Fallback: solo aplicamos el filtro si deja un catálogo sano (≥18).
-    if (byEquip.length >= 18) exercises = byEquip;
+    exercises = exercises.filter((e) =>
+      Array.isArray(e.equipment) && e.equipment.every(tokenOk)
+    );
+  }
+  if (exercises.length < 3) {
+    return jsonResponse({ ok: false, code: 'routine_catalog_insufficient' }, 422);
+  }
+  const bySlug = new Map(exercises.map((exercise) => [exercise.slug, exercise]));
+  const contextKey = await planContextKey('routine-v2', [profile, onboarding, requestedDays, sessionMinutes]);
+  const warning = requiresClearance
+    ? { medical_clearance_warning: true,
+        medical_clearance_message: 'Consulta a un profesional antes de empezar si tienes condiciones de salud.' }
+    : {};
+  const lowVol = requiresClearance || pregnancyStatus;
+  if (!body.force_regenerate) {
+    const { data: cached } = await supabase.from('routine_plans')
+      .select('plan_json, quality_flags, catalog_size')
+      .eq('user_id', user.id)
+      .maybeSingle();
+    if (cached?.plan_json?.context_key === contextKey) {
+      const plan = validateRoutine(cached.plan_json, requestedDays, sessionMinutes, bySlug, lowVol);
+      if (plan) return jsonResponse({
+        ok: true, validated: true, plan, cached: true, catalog_size: cached.catalog_size,
+        quality_flags: cached.quality_flags, ...warning,
+      });
+    }
   }
 
   // 2d) Separar cardio del trabajo de fuerza para dosificarlo por objetivo.
@@ -411,7 +427,6 @@ serve(async (req) => {
 
   // Volumen semanal objetivo por músculo (Schoenfeld 2017 meta-análisis;
   // NSCA). Ajustado a los días disponibles y a clearance.
-  const lowVol = requiresClearance || pregnancyStatus;
   const volumeGuidance = lowVol
     ? '~6-10 series semanales por grupo muscular principal (volumen reducido por seguridad).'
     : days <= 3
@@ -438,11 +453,11 @@ ${exerciseListText}
 
 Reglas (cúmplelas todas):
 1. SPLIT: respeta la estructura indicada arriba. Cada día debe tener un "focus" coherente con esa estructura.
-2. SELECCIÓN: 4 a 7 ejercicios por día. Empieza SIEMPRE con los compuestos (compuesto) y deja aislamiento/estabilización al final.
+2. SELECCIÓN: 3 a 7 ejercicios por día según la duración. Empieza SIEMPRE con los compuestos (compuesto) y deja aislamiento/estabilización al final.
 3. VOLUMEN SEMANAL: apunta a ${volumeGuidance} Reparte las series entre los días para no sobrecargar un músculo en un solo día.
 4. BALANCE: equilibra empuje vs tirón (pecho/hombro/tríceps ≈ espalda/bíceps) y no descuides piernas (cuádriceps, femoral, glúteos). Evita rutinas "solo torso".
 5. REPS: ${repScheme}. Ajusta según si el ejercicio es compuesto (menos reps) o aislamiento (más reps).
-6. SERIES: ${requiresClearance ? '2-3 por ejercicio (volumen reducido por seguridad)' : '3-4 por ejercicio'}.
+6. SERIES: ${lowVol ? '1-3 por ejercicio (volumen reducido)' : '2-4 por ejercicio'}. Todo el trabajo y los descansos deben caber en ${sessionMinutes} minutos.
 7. DESCANSO (rest_seconds): compuestos pesados 120-180s, accesorios 60-90s, cardio/core 30-60s.
 8. CARDIO/ACONDICIONAMIENTO:
 ${cardioGuidance}
@@ -450,44 +465,32 @@ ${cardioGuidance}
 10. NO incluyas texto fuera del JSON. Formato exacto:
 {"days":[{"day":1,"focus":"Empuje (pecho, hombro, tríceps)","exercises":[{"slug":"press-banca-barra","name":"Press de banca con barra","sets":4,"reps":"6-8","rest_seconds":120}]}]}`;
 
-  let plan: PlanResponse;
-  try {
-    plan = await chatJson<PlanResponse>({
-      model: 'gpt-4o-mini',
-      temperature: 0.4,
-      maxTokens: 1800,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        {
-          role: 'user',
-          content: `Arma mi plan semanal de ${userProfile.training_days_per_week} dias, sesiones de ~${userProfile.session_duration_min} min, objetivo ${userProfile.fitness_goal ?? 'mantener'}.`,
-        },
-      ],
-    });
-  } catch (e) {
-    const err = e as OpenAIError;
-    console.error('OpenAI error', err);
-    return errorResponse(`AI error: ${err.message}`, err.status ?? 500);
+  let finalPlan: PlanResponse | undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await enforceMonthlyCap(supabase, user.id, 'generate-routine');
+      const plan = await chatJson<PlanResponse>({
+        model: 'gpt-4o-mini',
+        temperature: 0.4,
+        maxTokens: 4000,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: 'Genera exactamente ' + days + ' días consecutivos, con ejercicios distintos ' +
+            'dentro de cada día y sesiones de hasta ' + sessionMinutes + ' minutos.' +
+            (attempt ? ' Corrige estructura, selección, series o duración; la salida anterior no era válida.' : '') },
+        ],
+      });
+      finalPlan = validateRoutine(plan, days, sessionMinutes, bySlug, lowVol);
+      if (finalPlan) break;
+    } catch (error) {
+      if (error instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+      console.error('Routine generation failed', (error as OpenAIError).status);
+      return errorResponse('Routine generation temporarily unavailable', 502);
+    }
   }
-
-  // 4) Validar que todos los slugs existan y, si requiere clearance, recortar
-  // -1 serie por ejercicio para reducir volumen.
-  const validSlugs = new Set(exercises.map((e) => e.slug));
-  const muscleBySlug = new Map(exercises.map((e) => [e.slug, e.muscle_group_primary]));
-  let cleanDays = (plan.days ?? []).map((d) => ({
-    ...d,
-    exercises: (d.exercises ?? [])
-      .filter((ex) => validSlugs.has(ex.slug))
-      .map((ex) =>
-        requiresClearance
-          ? { ...ex, sets: Math.max(1, (ex.sets ?? 3) - 1) }
-          : ex,
-      ),
-  }));
-  // Descartar días que quedaron sin ejercicios válidos.
-  cleanDays = cleanDays.filter((d) => d.exercises.length > 0);
-
-  const finalPlan = { days: cleanDays };
+  if (!finalPlan) return jsonResponse({ ok: false, code: 'routine_plan_invalid' }, 422);
+  const cleanDays = finalPlan.days;
+  const muscleBySlug = new Map(exercises.map((exercise) => [exercise.slug, exercise.muscle_group_primary]));
 
   // 4b) AUDITORÍA DE CALIDAD del plan (igual que nutrición tiene quality_flags).
   // Volumen semanal por grupo muscular + balance empuje/tirón/pierna.
@@ -530,23 +533,26 @@ ${cardioGuidance}
   // Persistir cache (upsert por user_id). Errores no son fatales: igual
   // devolvemos el plan al cliente.
   try {
-    await supabase
+    const { error } = await supabase
       .from('routine_plans')
       .upsert({
         user_id: user.id,
-        plan_json: finalPlan,
+        plan_json: { ...finalPlan, context_key: contextKey },
         days_per_week: userProfile.training_days_per_week,
         session_duration_min: userProfile.session_duration_min,
         catalog_size: exercises.length,
         quality_flags: qualityFlags,
         updated_at: new Date().toISOString(),
       }, { onConflict: 'user_id' });
+    if (error) throw error;
   } catch (e) {
-    console.error('routine_plans upsert warning:', e);
+    console.error('routine_plans upsert failed:', e);
+    return errorResponse('Could not save routine plan', 503);
   }
 
   const response: Record<string, unknown> = {
     ok: true,
+    validated: true,
     plan: finalPlan,
     catalog_size: exercises.length,
     cached: false,
@@ -554,12 +560,7 @@ ${cardioGuidance}
     low_quality: lowQuality,
     split_used: splitPref || 'auto',
   };
-  if (requiresClearance) {
-    response.medical_clearance_warning = true;
-    response.medical_clearance_message =
-      'Detectamos posibles condiciones de salud. Consulta a un medico antes de empezar y avisanos si algun ejercicio te incomoda.';
-  }
-  return jsonResponse(response);
+  return jsonResponse({ ...response, ...warning });
 });
 
 // Silencia "unused" para corsHeaders re-export-style si quisieras.

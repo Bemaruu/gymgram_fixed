@@ -861,7 +861,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       // Cargar notificaciones con perfil del actor
       final data = await client
           .from('notifications')
-          .select('id, type, post_id, read_at, created_at, actor:profiles!actor_id(id, username, avatar_url)')
+          .select('id, type, post_id, read_at, created_at, actor:public_profiles!actor_id(id, username, avatar_url)')
           .eq('user_id', uid)
           .order('created_at', ascending: false)
           .limit(50);
