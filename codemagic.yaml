@@ -48,19 +48,17 @@ workflows:
         script: |
           set -e
           keychain initialize
-          # Si no existe un cert Distribution cuya private key esta API
-          # key pueda usar, lo creamos. El viejo de "Benjamin Rodriguez"
-          # fue hecho por otra API key y no podemos leer su private key.
-          if ! app-store-connect certificates list --type IOS_DISTRIBUTION \
-                 --certificate-key-path /tmp/dist_private_key.pem >/dev/null 2>&1; then
-            app-store-connect certificates create \
-              --type IOS_DISTRIBUTION \
-              --certificate-key-path /tmp/dist_private_key.pem \
-              --save
-          fi
+          # Crear un Distribution cert nuevo con su private key visible
+          # para esta API key. El viejo ("Benjamin Rodriguez") fue hecho
+          # por otra API key y no accedemos a su llave privada.
+          # Si Apple ya tiene 2 certs (el maximo), el create falla y se
+          # contempla manualmente revocando uno viejo. --save persiste
+          # cert + private key en la ruta default del CLI.
+          app-store-connect certificates create \
+            --type IOS_DISTRIBUTION \
+            --save || echo "Cert create ya resuelto o cupo lleno"
           app-store-connect fetch-signing-files com.gymgram.fit \
             --type IOS_APP_STORE \
-            --certificate-key-path /tmp/dist_private_key.pem \
             --create
           keychain add-certificates
 
