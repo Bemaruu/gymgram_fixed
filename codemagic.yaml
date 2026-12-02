@@ -46,9 +46,21 @@ workflows:
 
       - name: Preparar llavero y bajar/crear signing files
         script: |
+          set -e
           keychain initialize
+          # Si no existe un cert Distribution cuya private key esta API
+          # key pueda usar, lo creamos. El viejo de "Benjamin Rodriguez"
+          # fue hecho por otra API key y no podemos leer su private key.
+          if ! app-store-connect certificates list --type IOS_DISTRIBUTION \
+                 --certificate-key-path /tmp/dist_private_key.pem >/dev/null 2>&1; then
+            app-store-connect certificates create \
+              --type IOS_DISTRIBUTION \
+              --certificate-key-path /tmp/dist_private_key.pem \
+              --save
+          fi
           app-store-connect fetch-signing-files com.gymgram.fit \
             --type IOS_APP_STORE \
+            --certificate-key-path /tmp/dist_private_key.pem \
             --create
           keychain add-certificates
 
