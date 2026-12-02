@@ -9,9 +9,6 @@ workflows:
       app_store_connect: gymgram-apple
 
     environment:
-      ios_signing:
-        distribution_type: app_store
-        bundle_identifier: com.gymgram.fit
       groups:
         # Importar los grupos donde estan las dart-defines (Codemagic UI
         # los pone en grupos por defecto). Sin esto el workflow no las ve.
