@@ -18,7 +18,7 @@ dependencies:
 
   supabase_flutter: ^2.8.4
   app_links: ^6.4.1
-  purchases_flutter: ^8.0.0
+  purchases_flutter: ^11.0.7
   mixpanel_flutter: ^2.3.0
   http: ^1.2.2
   mobile_scanner: ^7.0.0
