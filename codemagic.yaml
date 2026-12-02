@@ -6,7 +6,7 @@ workflows:
     instance_type: mac_mini_m2
 
     integrations:
-      app_store_connect: gymgram-apple
+      app_store_connect: Codemagic GymGram
 
     environment:
       groups:
