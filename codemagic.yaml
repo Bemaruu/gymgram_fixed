@@ -61,10 +61,8 @@ workflows:
             --create
           keychain add-certificates
 
-      - name: Aplicar firma para TestFlight interno
-        script: >-
-          xcode-project use-profiles
-          --custom-export-options='{"testFlightInternalTestingOnly": true}'
+      - name: Aplicar firma (App Store distribution, apto externo)
+        script: xcode-project use-profiles
 
       - name: Build IPA (firmado, con dart-defines)
         script: |
