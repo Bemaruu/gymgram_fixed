@@ -234,7 +234,7 @@ serve(async (req) => {
       prompt: 'Clasifica esta foto y, si es comida, devuelve los alimentos visibles con su porcion estimada en gramos y macros para esa porcion.',
       imageBase64,
       mimeType,
-      maxTokens: 500,
+      maxTokens: 1200,
       schema: FOOD_SCHEMA,
       strictSafety: true,
     });
