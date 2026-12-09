@@ -3,6 +3,16 @@
 
 const GEMINI_API_KEY = Deno.env.get('GEMINI_API_KEY');
 
+export type GeminiTextModel =
+  | 'gemini-2.5-flash-lite'
+  | 'gemini-2.5-flash'
+  | 'gemini-3.1-flash-lite'
+  | 'gemini-3.5-flash-lite';
+
+function resolveSimpleModel(fallback: GeminiTextModel): string {
+  return Deno.env.get('GYMGRAM_GEMINI_SIMPLE_MODEL')?.trim() || fallback;
+}
+
 export class GeminiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -19,6 +29,87 @@ export class GeminiSafetyBlocked extends Error {
     this.name = 'GeminiSafetyBlocked';
     this.category = category;
   }
+}
+
+export type GeminiChatMessage = {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+};
+
+export type GeminiChatOptions = {
+  model?: GeminiTextModel;
+  messages: GeminiChatMessage[];
+  temperature?: number;
+  maxTokens?: number;
+  json?: boolean;
+  schema?: Record<string, unknown>;
+};
+
+async function callGeminiText(opts: GeminiChatOptions): Promise<string> {
+  if (!GEMINI_API_KEY) {
+    throw new GeminiError(
+      500,
+      'GEMINI_API_KEY is not set. Run: supabase secrets set GEMINI_API_KEY=...',
+    );
+  }
+
+  const model = resolveSimpleModel(opts.model ?? 'gemini-2.5-flash-lite');
+  const url =
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
+
+  const systemText = opts.messages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content)
+    .join('\n\n');
+
+  const contents = opts.messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content }],
+    }));
+
+  const generationConfig: Record<string, unknown> = {
+    temperature: opts.temperature ?? 0.7,
+    maxOutputTokens: opts.maxTokens ?? 500,
+  };
+  if (opts.json) generationConfig.responseMimeType = 'application/json';
+  if (opts.schema) generationConfig.responseSchema = opts.schema;
+
+  const body: Record<string, unknown> = {
+    contents,
+    generationConfig,
+  };
+  if (systemText) body.systemInstruction = { parts: [{ text: systemText }] };
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new GeminiError(res.status, `Gemini ${res.status}: ${text}`);
+  }
+
+  const data = await res.json();
+  const content = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (typeof content !== 'string' || !content.trim()) {
+    throw new GeminiError(500, 'Gemini returned no text content');
+  }
+  return content;
+}
+
+/** Text chat. Drop-in replacement for openai.ts `chat`. */
+export async function chat(opts: GeminiChatOptions): Promise<string> {
+  return await callGeminiText(opts);
+}
+
+/** JSON chat. Drop-in replacement for openai.ts `chatJson`. */
+export async function chatJson<T>(opts: GeminiChatOptions): Promise<T> {
+  const raw = await callGeminiText({ ...opts, json: true });
+  return JSON.parse(raw) as T;
 }
 
 export type GeminiVisionOptions = {

@@ -18,7 +18,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
-import { chat, OpenAIError } from '../_shared/openai.ts';
+import { chat, GeminiError } from '../_shared/gemini.ts';
 import { profileContext, trainerPersona, UserProfile } from '../_shared/prompts.ts';
 import { pushToUser } from '../_shared/fcm.ts';
 import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
@@ -106,7 +106,6 @@ serve(async (req) => {
   try {
     await enforceMonthlyCap(supabase, user.id, 'post-workout-ai-response');
     aiText = await chat({
-      model: 'gpt-4o-mini', // conversacion post-entreno: frecuente y barata
       temperature: 0.65,
       maxTokens: 250,
       messages: [
@@ -116,7 +115,7 @@ serve(async (req) => {
     });
   } catch (e) {
     if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
-    console.error('Post-workout provider failed', (e as OpenAIError).status);
+    console.error('Post-workout provider failed', (e as GeminiError).status);
     return errorResponse('Post-workout feedback temporarily unavailable', 502);
   }
 

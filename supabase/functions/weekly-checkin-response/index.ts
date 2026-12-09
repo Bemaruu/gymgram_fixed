@@ -9,7 +9,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
-import { chat, OpenAIError } from '../_shared/openai.ts';
+import { chat, GeminiError } from '../_shared/gemini.ts';
 import { trainerPersona } from '../_shared/prompts.ts';
 import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
 
@@ -73,7 +73,6 @@ serve(async (req) => {
   try {
     await enforceMonthlyCap(supabase, user.id, 'weekly-checkin-response');
     aiText = await chat({
-      model: 'gpt-4o-mini',
       temperature: 0.6,
       maxTokens: 180,
       messages: [
@@ -83,7 +82,7 @@ serve(async (req) => {
     });
   } catch (e) {
     if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
-    console.error('Check-in provider failed', (e as OpenAIError).status);
+    console.error('Check-in provider failed', (e as GeminiError).status);
     return errorResponse('Could not answer check-in', 502);
   }
 

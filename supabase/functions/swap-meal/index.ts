@@ -9,8 +9,9 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
-import { chatJson, OpenAIError } from '../_shared/openai.ts';
+import { chatJson, GeminiError } from '../_shared/gemini.ts';
 import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { isPantryStaple, UNIVERSAL_PANTRY_HINTS } from '../_shared/casero-filter.ts';
 
 type FoodRow = {
   id: string;
@@ -111,11 +112,19 @@ serve(async (req) => {
     .limit(350);
 
   const foods = (foodsRaw ?? []) as FoodRow[];
+  const isHomePopularEarly = (f: FoodRow) =>
+    Array.isArray(f.popular_in) &&
+    f.popular_in.some((c) => c.toUpperCase() === countryCode);
+  const isHomeStyle = preferences.has('omnivore') || preferences.has('casero') ||
+    preferences.size === 0 || preferences.has('no_preference');
   const filtered = foods.filter((f) => {
     if (f.ai_exclude_from_plan === true) return false;
     const n = f.name.toLowerCase();
     if (excludeNames.includes(n)) return false;
     for (const b of blacklist) { if (b && n.includes(b)) return false; }
+    // Modo casero: descarta exóticos (quinoa/soba/tofu/kale/etc.) salvo
+    // que estén marcados [CASERO] para el país del usuario.
+    if (isHomeStyle && !isPantryStaple(f.name, isHomePopularEarly(f))) return false;
     return true;
   });
   if (filtered.length === 0) return errorResponse('No foods', 422);
@@ -130,9 +139,7 @@ serve(async (req) => {
         : ['breakfast','snack','lunch','snack','dinner','snack'];
   const mealType = meals[Math.max(0, Math.min(mealIndex, meals.length - 1))];
 
-  const isHomePopular = (f: FoodRow) =>
-    Array.isArray(f.popular_in) &&
-    f.popular_in.some((c) => c.toUpperCase() === countryCode);
+  const isHomePopular = isHomePopularEarly;
 
   // Lista compacta: prioriza [CASERO]. Limitamos a 80 items.
   const sorted = [...filtered].sort((a, b) => (isHomePopular(a) ? 0 : 1) - (isHomePopular(b) ? 0 : 1));
@@ -142,8 +149,6 @@ serve(async (req) => {
   }).join('\n');
 
   const kcalTarget = goals?.daily_kcal ?? 2000;
-  const isHomeStyle = preferences.has('omnivore') || preferences.has('casero') ||
-    preferences.size === 0 || preferences.has('no_preference');
   const isVegan = preferences.has('vegan') || preferences.has('vegana');
 
   const system = `Eres NutriCore. Devuelves UN SOLO plato en JSON estricto, sin texto adicional.
@@ -161,10 +166,11 @@ ${foodList}
 REGLAS:
 1. Devuelve 2-4 alimentos coherentes para esta comida.
 2. Si es almuerzo o cena: al menos 1 fuente proteica clara + 1 carbo o vegetal. Fruta NUNCA como plato principal.
-3. ${isHomeStyle ? `Prioriza items [CASERO]. Plato sencillo, popular, ingredientes que siempre hay en una casa de ${countryCode}.` : 'Respeta la dieta declarada.'}
-${isVegan ? '4. Dieta VEGANA: nada de carne/pescado/lácteos/huevo.' : ''}
-5. Usa SOLO nombres exactos del catálogo.
-6. kcal = round(grams/100 * kcal_per_100g). Lo mismo para protein/carbs/fat. Redondea a enteros.
+3. ${isHomeStyle ? `DIETA CASERA: usa SOLO items [CASERO] para el plato principal. Si falta [CASERO] para el acompañamiento, usa básicos de despensa universal: ${UNIVERSAL_PANTRY_HINTS}. PROHIBIDO: quinoa, bulgur, farro, soba, udon, cous cous, tofu, tempeh, seitan, edamame, kale, tahini, hummus, sushi, poke, pad thai, focaccia, bagel, brioche, arroz basmati/arborio/sushi, pitahaya, lychee, chía como ingrediente dominante. Ingredientes que siempre hay en una casa de ${countryCode}.` : 'Respeta la dieta declarada.'}
+4. COMBINACIONES SENSATAS: nada de fruta con sal/carne/embutidos ("frutilla con sal", "manzana con atún" están prohibidos). Fruta solo va sola, con yogur/avena/leche, o como postre. Si una combinación no es normal en una casa del país, NO la uses.
+${isVegan ? '5. Dieta VEGANA: nada de carne/pescado/lácteos/huevo.' : ''}
+6. Usa SOLO nombres exactos del catálogo.
+7. kcal = round(grams/100 * kcal_per_100g). Lo mismo para protein/carbs/fat. Redondea a enteros.
 
 FORMATO JSON EXACTO:
 {
@@ -177,7 +183,6 @@ FORMATO JSON EXACTO:
   let meal: MealOut;
   try {
     meal = await chatJson<MealOut>({
-      model: 'gpt-4o-mini',
       temperature: 0.8,
       maxTokens: 600,
       messages: [
@@ -186,7 +191,7 @@ FORMATO JSON EXACTO:
       ],
     });
   } catch (e) {
-    const err = e as OpenAIError;
+    const err = e as GeminiError;
     return errorResponse(`AI error: ${err.message}`, err.status ?? 500);
   }
 
