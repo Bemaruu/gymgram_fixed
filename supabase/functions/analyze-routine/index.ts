@@ -19,7 +19,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, OpenAIError } from '../_shared/openai.ts';
-import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
 
 type RoutineRow = {
   id: string;
@@ -106,6 +106,7 @@ serve(async (req) => {
     await enforceMonthlyCap(supabase, user.id, 'analyze-routine');
   } catch (e) {
     if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+    if (e instanceof BurstLimitError) return errorResponse('Too many requests, try again in a minute', 429);
     throw e;
   }
 

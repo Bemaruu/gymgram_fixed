@@ -10,7 +10,18 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, GeminiError } from '../_shared/gemini.ts';
-import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+
+// Limpieza del input `exclude[]` que el user manda y termina en el prompt.
+// Protege contra inyección de prompt y payloads gigantes.
+function sanitizeExcludeList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, 20) // max 20 items
+    .filter((s): s is string => typeof s === 'string')
+    .map((s) => s.slice(0, 50).replace(/[\r\n`\\"]/g, '').trim())
+    .filter((s) => s.length > 0);
+}
 import { isPantryStaple, UNIVERSAL_PANTRY_HINTS } from '../_shared/casero-filter.ts';
 
 type FoodRow = {
@@ -61,7 +72,7 @@ serve(async (req) => {
 
   const day = Number(body.day ?? 1);
   const mealIndex = Number(body.meal_index ?? 0);
-  const excludeNames = (body.exclude ?? []).map((s) => s.toLowerCase());
+  const excludeNames = sanitizeExcludeList(body.exclude).map((s) => s.toLowerCase());
   if (!Number.isFinite(day) || day < 1 || day > 7) {
     return errorResponse('day must be 1..7', 400);
   }
@@ -69,6 +80,7 @@ serve(async (req) => {
   try { await enforceMonthlyCap(supabase, user.id, 'swap-meal'); }
   catch (e) {
     if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+    if (e instanceof BurstLimitError) return errorResponse('Demasiadas solicitudes, espera un minuto', 429);
     throw e;
   }
 

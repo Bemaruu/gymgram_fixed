@@ -15,7 +15,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chat, OpenAIError } from '../_shared/openai.ts';
-import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
 import { trainerPersona } from '../_shared/prompts.ts';
 import { pushToUser } from '../_shared/fcm.ts';
 
@@ -309,6 +309,7 @@ ${checkinBlock}`;
   } catch (e) {
     const err = e as OpenAIError;
     if (e instanceof UsageCapError) return { generated: false, reason: 'quota' };
+    if (e instanceof BurstLimitError) return { generated: false, reason: 'burst' };
     console.error('Monthly report provider failed', err.status);
     return { generated: false, reason: 'ai_error' };
   }

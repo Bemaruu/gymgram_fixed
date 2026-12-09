@@ -17,7 +17,7 @@ import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chat, ChatMessage, OpenAIError } from '../_shared/openai.ts';
 import { profileContext, trainerPersona, UserProfile } from '../_shared/prompts.ts';
-import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
 import { CANNED_REFUSAL, GUARDRAIL_REMINDER, screenUserMessage } from '../_shared/chat_guard.ts';
 
 const DAILY_LIMIT = 10;
@@ -150,6 +150,7 @@ serve(async (req) => {
     });
   } catch (e) {
     if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+    if (e instanceof BurstLimitError) return errorResponse('Too many messages, try again in a minute', 429);
     console.error('Coach provider failed', (e as OpenAIError).status);
     return errorResponse('Coach temporarily unavailable', 502);
   }

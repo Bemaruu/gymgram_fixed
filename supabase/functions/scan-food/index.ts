@@ -16,7 +16,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { visionJson, GeminiError, GeminiSafetyBlocked } from '../_shared/gemini.ts';
-import { GLOBAL_MONTHLY_CAP } from '../_shared/usage.ts';
+import { BurstLimitError, enforceBurstLimit, GLOBAL_MONTHLY_CAP } from '../_shared/usage.ts';
 
 const DAILY_CAP: Record<string, number> = { plus: 15, premium: 30 };
 const MAX_BASE64_LEN = 10_000_000;
@@ -223,6 +223,16 @@ serve(async (req) => {
 
   if ((monthlyRes.count ?? 0) >= GLOBAL_MONTHLY_CAP) {
     return errorResponse('Limite mensual de IA alcanzado', 429);
+  }
+
+  // Burst por minuto across TODAS las edges IA (safety net anti-script).
+  try {
+    await enforceBurstLimit(supabase, user.id);
+  } catch (e) {
+    if (e instanceof BurstLimitError) {
+      return errorResponse('Demasiados escaneos seguidos. Espera un minuto.', 429);
+    }
+    throw e;
   }
 
   // Gemini vision con safety estricto.

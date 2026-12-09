@@ -21,7 +21,7 @@ import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chat, GeminiError } from '../_shared/gemini.ts';
 import { profileContext, trainerPersona, UserProfile } from '../_shared/prompts.ts';
 import { pushToUser } from '../_shared/fcm.ts';
-import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
 
 serve(async (req) => {
   const pre = handlePreflight(req);
@@ -115,6 +115,7 @@ serve(async (req) => {
     });
   } catch (e) {
     if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+    if (e instanceof BurstLimitError) return errorResponse('Demasiadas solicitudes, espera un minuto', 429);
     console.error('Post-workout provider failed', (e as GeminiError).status);
     return errorResponse('Post-workout feedback temporarily unavailable', 502);
   }

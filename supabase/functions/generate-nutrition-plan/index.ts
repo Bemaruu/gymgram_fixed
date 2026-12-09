@@ -15,8 +15,9 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, OpenAIError } from '../_shared/openai.ts';
-import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
 import { planContextKey } from '../_shared/plan-context.ts';
+import { isPantryStaple, UNIVERSAL_PANTRY_HINTS } from '../_shared/casero-filter.ts';
 
 type FoodRow = {
   id: string;
@@ -453,7 +454,7 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
     kcal: kcalTarget, protein: pTarget, carbs: cTarget, fat: fTarget,
     fiber: fiberTarget, sodium: sodiumMax, safeMode: eatingDisorderSafeMode,
   };
-  const contextKey = await planContextKey('nutrition-v2', [
+  const contextKey = await planContextKey('nutrition-v3-casero', [
     profile.fitness_goal, profile.weight, profile.age, profile.gender,
     profile.requires_medical_clearance === true, countryCode,
     onb?.cooking_time_preference, mealsPerDay, targets, goalExpired,
@@ -593,13 +594,24 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
     'Snacks':        { total: 20, casero: 5 },
   };
 
+  // Modo CASERO estricto: cuando el usuario eligió dieta casera/omnívora,
+  // filtramos la lista "rest" (no-casero) con isPantryStaple para que no
+  // entren quinoa/bulgur/soba/udon/farro/tofu/kale/etc. al prompt.
+  const strictCasero =
+    prefList.includes('omnivore') ||
+    prefList.includes('casero') ||
+    prefList.length === 0 ||
+    prefList.includes('no_preference');
+
   function pickStratified(cat: string): FoodRow[] {
     const items = (byCategory[cat] ?? []).slice();
     if (items.length === 0) return [];
     const quota = CATEGORY_QUOTAS[cat] ?? { total: 15, casero: 5 };
     const caseros = items.filter(isHomePopular).slice(0, quota.casero);
     const seen = new Set(caseros.map((f) => f.id));
-    const rest = items.filter((f) => !seen.has(f.id));
+    const rest = items
+      .filter((f) => !seen.has(f.id))
+      .filter((f) => !strictCasero || isPantryStaple(f.name, false));
     const remaining = Math.max(0, quota.total - caseros.length);
     return [...caseros, ...rest.slice(0, remaining)];
   }
@@ -628,11 +640,7 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
     .filter(Boolean)
     .join('\n\n');
 
-  const isHomeStyle =
-    prefList.includes('omnivore') ||
-    prefList.includes('casero') ||
-    prefList.length === 0 ||
-    prefList.includes('no_preference');
+  const isHomeStyle = strictCasero;
   // Peso real para reglas ACSM post-entreno (g/kg). Si no hay peso, usar 70 kg
   // como aproximación; el validador server-side acota cualquier exceso.
   const weightKg = Number(profile.weight ?? 70) || 70;
@@ -707,14 +715,20 @@ REGLAS NUMERADAS (cúmplelas todas, en orden):
 
 3. DIETA CASERA (${isHomeStyle ? 'ACTIVA' : 'inactiva'}):
    ${isHomeStyle
-     ? `- El usuario eligió dieta "Casera". Esto significa: platos sencillos, populares, con ingredientes que siempre hay en una casa del país ${countryCode}. NADA exótico, NADA raro.
-   - En al menos 5 de los 7 ALMUERZOS y al menos 4 de las 7 CENAS, el plato principal debe estar marcado [CASERO].
-   - Acompañamientos también deben preferir items [CASERO] (pan local, ensalada simple del país, arroz/fideos, papa, palta, tomate, lechuga).
-   - PROHIBIDO recomendar comida rápida de cadenas (no aparecerá en el catálogo, pero si la inventas se descarta).
-   - Evita ingredientes raros o gourmet (tofu, edamame, quinoa exótica, kale, etc.) salvo que estén marcados [CASERO] para el país.`
+     ? `- El usuario eligió dieta "Casera". Esto significa: platos sencillos, populares, con ingredientes que siempre hay en una casa del país ${countryCode}. NADA exótico, NADA raro, NADA gourmet.
+   - EN LAS 7 CENAS Y LOS 7 ALMUERZOS el plato principal debe estar marcado [CASERO]. No es un piso, es un techo: usa SOLO [CASERO] como plato principal.
+   - Acompañamientos y snacks: también preferir [CASERO]. Si no hay suficiente [CASERO] en la categoría, elige básicos de despensa universal: ${UNIVERSAL_PANTRY_HINTS}.
+   - PROHIBIDO ABSOLUTAMENTE (aunque aparezca en el catálogo global): quinoa, bulgur, farro, espelta, mijo, buckwheat / trigo sarraceno, cous cous, tapioca, arrowroot, arroz basmati, arroz arborio, arroz para sushi, arroz salvaje, soba, udon, ramen, pho, tofu, tempeh, seitan, edamame, miso, kefir, kimchi, natto, kale, bok choy, radicchio, hinojo, pitahaya, durian, lychee, jackfruit, chía como ingrediente dominante, tahini, maca, hummus, falafel, sushi, poke, tempura, teriyaki, pad thai, focaccia, ciabatta, brioche, bagel, baguette, pretzel. Si alguno aparece en el catálogo, NO lo uses.
+   - PROHIBIDO recomendar comida rápida de cadenas ni mezclas raras.`
      : `- Respeta la dieta declarada (${prefList.join(', ') || 'sin preferencia'}). Si es vegetariana/vegana evita carnes/pescados/huevo según corresponda.`}
    - Si preferencias incluye 'mediterránea': prioriza pescado, aceite de oliva, legumbres y vegetales.
    - Si tiempo de cocina = 'no_time' o 'quick_lt_15m': prioriza Preparaciones ya armadas (1 ítem fuerte + ensalada + bebida).
+
+3.1 COMBINACIONES SENSATAS (regla anti "mezclas raras"):
+   - Fruta se consume sola, con yogur/avena/granola, con lácteo, o como postre. NUNCA con sal, embutidos, pescado o carne salada. Prohibido: "frutilla con sal", "sandía con jamón" (salvo melón+jamón que sí es tradicional), "manzana con atún", "pollo con plátano", "huevo con frutilla".
+   - No mezcles dos carnes principales en el mismo plato (ej. pollo + atún + res).
+   - No pongas más de un lácteo dulce por comida (ej. yogur + leche + helado).
+   - Si dudas si una combinación es normal en una casa del país ${countryCode}, NO la uses.
 
 4. VARIEDAD SEMANAL (no seas perezoso):
    - Ningún alimento puede aparecer más de 3 veces en toda la semana en la misma comida.
@@ -805,6 +819,7 @@ FORMATO JSON EXACTO:
       });
     } catch (error) {
       if (error instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+      if (error instanceof BurstLimitError) return errorResponse('Too many requests, try again in a minute', 429);
       console.error('Nutrition generation failed', (error as OpenAIError).status);
       return errorResponse('Nutrition generation temporarily unavailable', 502);
     }

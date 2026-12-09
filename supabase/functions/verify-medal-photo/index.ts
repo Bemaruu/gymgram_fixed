@@ -19,6 +19,11 @@ import { encode as base64Encode } from 'https://deno.land/std@0.168.0/encoding/b
 import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts';
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { visionJson, OpenAIError } from '../_shared/openai.ts';
+import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+
+// Max intentos/día por usuario por medalla. Protege contra spam de la misma
+// medalla (verify-medal-photo usa gpt-4o vision = el modelo más caro del stack).
+const DAILY_ATTEMPTS_PER_BADGE = 5;
 
 // Criterios de verificacion por medalla (fuente de verdad en el servidor).
 const CRITERIA: Record<string, string> = {
@@ -78,6 +83,31 @@ serve(async (req) => {
     .maybeSingle();
   if (existing && (existing.progress as number) >= 1.0) {
     return jsonResponse({ ok: true, approved: true, reason: 'Ya tienes esta medalla.' });
+  }
+
+  // Cap diario por medalla: max N intentos/día (bloquea spam de la misma medalla).
+  const dayStart = new Date();
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const { count: todayAttempts } = await supabase
+    .from('medal_submissions')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', user.id)
+    .eq('badge_id', badgeId)
+    .gte('reviewed_at', dayStart.toISOString());
+  if ((todayAttempts ?? 0) >= DAILY_ATTEMPTS_PER_BADGE) {
+    return errorResponse(
+      `Máximo ${DAILY_ATTEMPTS_PER_BADGE} intentos/día por medalla. Intenta mañana.`,
+      429,
+    );
+  }
+
+  // Cap mensual global + burst por minuto (red de seguridad anti-abuso).
+  try {
+    await enforceMonthlyCap(supabase, user.id, 'verify-medal-photo');
+  } catch (e) {
+    if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+    if (e instanceof BurstLimitError) return errorResponse('Too many requests, try again in a minute', 429);
+    throw e;
   }
 
   // Descarga la imagen del bucket privado.

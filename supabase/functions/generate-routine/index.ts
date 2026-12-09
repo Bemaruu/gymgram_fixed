@@ -15,7 +15,7 @@ import { corsHeaders, errorResponse, handlePreflight, jsonResponse } from '../_s
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, OpenAIError } from '../_shared/openai.ts';
 import { profileContext, UserProfile } from '../_shared/prompts.ts';
-import { enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
 import { planContextKey } from '../_shared/plan-context.ts';
 
 type ExerciseRow = {
@@ -484,6 +484,7 @@ ${cardioGuidance}
       if (finalPlan) break;
     } catch (error) {
       if (error instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
+      if (error instanceof BurstLimitError) return errorResponse('Too many requests, try again in a minute', 429);
       console.error('Routine generation failed', (error as OpenAIError).status);
       return errorResponse('Routine generation temporarily unavailable', 502);
     }
