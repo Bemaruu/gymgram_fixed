@@ -12,6 +12,7 @@ import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chat, GeminiError } from '../_shared/gemini.ts';
 import { trainerPersona } from '../_shared/prompts.ts';
 import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { captureException } from '../_shared/sentry.ts';
 
 serve(async (req) => {
   const pre = handlePreflight(req);
@@ -83,6 +84,7 @@ serve(async (req) => {
   } catch (e) {
     if (e instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
     if (e instanceof BurstLimitError) return errorResponse('Demasiadas solicitudes, espera un minuto', 429);
+    captureException(e, { fn: 'weekly-checkin-response', user_id: user.id });
     console.error('Check-in provider failed', (e as GeminiError).status);
     return errorResponse('Could not answer check-in', 502);
   }

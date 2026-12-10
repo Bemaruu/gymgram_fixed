@@ -20,6 +20,7 @@ import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, OpenAIError } from '../_shared/openai.ts';
 import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { captureException } from '../_shared/sentry.ts';
 
 type RoutineRow = {
   id: string;
@@ -253,6 +254,7 @@ Reglas:
     });
   } catch (e) {
     const err = e as OpenAIError;
+    captureException(err, { fn: 'analyze-routine', user_id: user.id });
     console.error('OpenAI error', err);
     return errorResponse(`AI error: ${err.message}`, err.status ?? 500);
   }

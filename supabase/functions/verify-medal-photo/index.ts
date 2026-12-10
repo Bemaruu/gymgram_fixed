@@ -20,6 +20,7 @@ import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { visionJson, OpenAIError } from '../_shared/openai.ts';
 import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { captureException } from '../_shared/sentry.ts';
 
 // Max intentos/día por usuario por medalla. Protege contra spam de la misma
 // medalla (verify-medal-photo usa gpt-4o vision = el modelo más caro del stack).
@@ -134,6 +135,7 @@ serve(async (req) => {
     });
   } catch (e) {
     const err = e as OpenAIError;
+    captureException(err, { fn: 'verify-medal-photo', user_id: user.id, badge_id: badgeId });
     console.error('vision error', err);
     return errorResponse(`Error de IA: ${err.message}`, err.status ?? 500);
   }

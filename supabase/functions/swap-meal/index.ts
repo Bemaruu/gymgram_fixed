@@ -11,6 +11,7 @@ import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, GeminiError } from '../_shared/gemini.ts';
 import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { captureException } from '../_shared/sentry.ts';
 
 // Limpieza del input `exclude[]` que el user manda y termina en el prompt.
 // Protege contra inyección de prompt y payloads gigantes.
@@ -204,6 +205,7 @@ FORMATO JSON EXACTO:
     });
   } catch (e) {
     const err = e as GeminiError;
+    captureException(err, { fn: 'swap-meal', user_id: user.id });
     return errorResponse(`AI error: ${err.message}`, err.status ?? 500);
   }
 
