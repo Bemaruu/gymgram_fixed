@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:sentry_flutter/sentry_flutter.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'core/app_colors.dart';
 import 'core/app_radius.dart';
@@ -18,10 +19,30 @@ import 'services/purchase_service.dart';
 const _supabaseUrl     = String.fromEnvironment('SUPABASE_URL');
 const _supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
 const _mixpanelToken   = String.fromEnvironment('MIXPANEL_TOKEN');
+const _sentryDsn       = String.fromEnvironment('SENTRY_DSN');
 
 Future<void> main() async {
-  await runZonedGuarded(_boot, (error, stack) {
+  // Sentry envuelve el runZonedGuarded. Si SENTRY_DSN está vacío, Sentry queda
+  // inactivo (no reporta, no crashea). El error handler local sigue funcionando.
+  if (_sentryDsn.isNotEmpty) {
+    await SentryFlutter.init(
+      (options) {
+        options.dsn = _sentryDsn;
+        options.environment = kReleaseMode ? 'production' : 'debug';
+        options.tracesSampleRate = 0.1; // 10% para no inflar costo
+        options.sendDefaultPii = false; // nunca enviar email/ip/uid por default
+      },
+      appRunner: () => runZonedGuarded(_boot, _fatalBoundary),
+    );
+    return;
+  }
+  await runZonedGuarded(_boot, _fatalBoundary);
+}
+
+void _fatalBoundary(Object error, StackTrace stack) {
     if (kDebugMode) debugPrint('GymGram fatal: $error\n$stack');
+    // Reportar a Sentry si está activo (no-op si DSN vacío).
+    unawaited(Sentry.captureException(error, stackTrace: stack));
     runApp(MaterialApp(
       home: Scaffold(
         backgroundColor: Colors.white,
@@ -68,7 +89,6 @@ Future<void> main() async {
         ),
       ),
     ));
-  });
 }
 
 Future<void> _boot() async {

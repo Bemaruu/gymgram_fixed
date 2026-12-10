@@ -16,6 +16,7 @@ import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, OpenAIError } from '../_shared/openai.ts';
 import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { captureException } from '../_shared/sentry.ts';
 import { planContextKey } from '../_shared/plan-context.ts';
 import { isPantryStaple, UNIVERSAL_PANTRY_HINTS } from '../_shared/casero-filter.ts';
 
@@ -820,6 +821,7 @@ FORMATO JSON EXACTO:
     } catch (error) {
       if (error instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
       if (error instanceof BurstLimitError) return errorResponse('Too many requests, try again in a minute', 429);
+      captureException(error, { fn: 'generate-nutrition-plan', user_id: user.id });
       console.error('Nutrition generation failed', (error as OpenAIError).status);
       return errorResponse('Nutrition generation temporarily unavailable', 502);
     }

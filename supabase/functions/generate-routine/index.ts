@@ -16,6 +16,7 @@ import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { chatJson, OpenAIError } from '../_shared/openai.ts';
 import { profileContext, UserProfile } from '../_shared/prompts.ts';
 import { BurstLimitError, enforceMonthlyCap, UsageCapError } from '../_shared/usage.ts';
+import { captureException } from '../_shared/sentry.ts';
 import { planContextKey } from '../_shared/plan-context.ts';
 
 type ExerciseRow = {
@@ -485,6 +486,7 @@ ${cardioGuidance}
     } catch (error) {
       if (error instanceof UsageCapError) return errorResponse('Monthly AI limit reached', 429);
       if (error instanceof BurstLimitError) return errorResponse('Too many requests, try again in a minute', 429);
+      captureException(error, { fn: 'generate-routine', user_id: user.id });
       console.error('Routine generation failed', (error as OpenAIError).status);
       return errorResponse('Routine generation temporarily unavailable', 502);
     }

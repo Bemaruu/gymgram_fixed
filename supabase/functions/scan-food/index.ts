@@ -17,6 +17,7 @@ import { errorResponse, handlePreflight, jsonResponse } from '../_shared/cors.ts
 import { getAuthedUser, serviceClient } from '../_shared/supabase.ts';
 import { visionJson, GeminiError, GeminiSafetyBlocked } from '../_shared/gemini.ts';
 import { BurstLimitError, enforceBurstLimit, GLOBAL_MONTHLY_CAP } from '../_shared/usage.ts';
+import { captureException } from '../_shared/sentry.ts';
 
 const DAILY_CAP: Record<string, number> = { plus: 15, premium: 30 };
 const MAX_BASE64_LEN = 10_000_000;
@@ -263,6 +264,7 @@ serve(async (req) => {
       }, 403);
     }
     const err = e as GeminiError;
+    captureException(err, { fn: 'scan-food', user_id: user.id });
     console.error('gemini error', err);
     return errorResponse(`Error de IA: ${err.message}`, err.status ?? 500);
   }
