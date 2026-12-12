@@ -253,11 +253,12 @@ type Tolerance = {
   proteinMinPct: number;
   weeklyKcalPct: number;
   fiberMinPct: number;
+  sodiumMaxPct: number;
 };
 
 const TOLERANCES: Tolerance[] = [
-  { dailyKcalPct: 0.12, proteinMinPct: 0.90, weeklyKcalPct: 0.05, fiberMinPct: 0.80 },
-  { dailyKcalPct: 0.18, proteinMinPct: 0.85, weeklyKcalPct: 0.10, fiberMinPct: 0.70 },
+  { dailyKcalPct: 0.12, proteinMinPct: 0.90, weeklyKcalPct: 0.05, fiberMinPct: 0.80, sodiumMaxPct: 1.15 },
+  { dailyKcalPct: 0.18, proteinMinPct: 0.85, weeklyKcalPct: 0.10, fiberMinPct: 0.70, sodiumMaxPct: 1.30 },
 ];
 
 function dayTotals(day: DayPlan) {
@@ -287,7 +288,7 @@ function validatePlan(plan: WeeklyPlan, targets: Targets, tol: Tolerance): strin
     if (t.protein < targets.protein * tol.proteinMinPct) {
       issues.push(`día ${day.day}: proteína ${Math.round(t.protein)}g < ${Math.round(targets.protein * tol.proteinMinPct)}`);
     }
-    if (t.sodium > targets.sodium * 1.15) {
+    if (t.sodium > targets.sodium * tol.sodiumMaxPct) {
       issues.push(`día ${day.day}: sodio ${Math.round(t.sodium)}mg sobre límite`);
     }
   }
@@ -318,10 +319,13 @@ function mulberry32(seed: number) {
 // - factor requerido debe caer en [FACTOR_MIN, FACTOR_MAX]
 // - penaliza recetas usadas >3x esta semana
 // - evita repetir misma receta en el mismo meal_type del día anterior
+// - penaliza sodio escalado del slot sobre el presupuesto del slot (sodio es
+//   lo que más revienta en comida chilena: cazuelas/guisos/sopas)
 // - prioriza score más cercano a 1.0 (menos distorsión)
 function pickRecipeForSlot(
   pool: BankRecipe[],
   slotKcal: number,
+  slotSodiumBudget: number,
   usage: Map<string, number>,
   lastDayByMeal: Map<string, string | undefined>,
   mealType: string,
@@ -339,6 +343,11 @@ function pickRecipeForSlot(
       if (mealType === 'dinner' && recentDinnerIds.has(r.id)) penalty += 100;
       if (lastDayByMeal.get(mealType) === r.id) penalty += 50;
       penalty += used * 10;
+      const scaledSodium = r.sodium_mg_per_serving * factor;
+      const sodiumRatio = slotSodiumBudget > 0 ? scaledSodium / slotSodiumBudget : 0;
+      // Penalty cuadrático sobre el exceso: receta en budget (ratio<=1) no suma,
+      // 2x budget suma 1.0, 3x suma 4.0. Supera a la distorsión de kcal.
+      if (sodiumRatio > 1) penalty += Math.pow(sodiumRatio - 1, 2) * 10;
       const distortion = Math.abs(factor - 1);
       return { recipe: r, factor, score: distortion + penalty + rnd() * 0.5 };
     })
@@ -372,8 +381,9 @@ function buildWeekFromBank(args: BuildArgs): { plan: WeeklyPlan | null; bottlene
     for (let i = 0; i < meals.length; i++) {
       const mealType = meals[i];
       const slotKcal = targets.kcal * ratios[i];
+      const slotSodiumBudget = targets.sodium * ratios[i];
       const choice = pickRecipeForSlot(
-        pool, slotKcal, usage, lastDayByMeal, mealType, rnd, recentDinnerIds,
+        pool, slotKcal, slotSodiumBudget, usage, lastDayByMeal, mealType, rnd, recentDinnerIds,
       );
       if (!choice) return { plan: null, bottleneck: `${mealType} día ${day}` };
       usage.set(choice.recipe.id, (usage.get(choice.recipe.id) ?? 0) + 1);
