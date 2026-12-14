@@ -50,7 +50,12 @@ workflows:
         script: flutter test
 
       - name: Install CocoaPods dependencies
-        script: cd ios && pod install
+        # --repo-update obliga a refrescar el spec cache de CocoaPods.
+        # Sin esto, cuando pub baja versiones recientes de plugins (ej.
+        # sentry_flutter 8.14.2 que pide Sentry/HybridSDK = 8.46.0) el pod
+        # install falla con "none of your spec sources contain a spec
+        # satisfying the dependency".
+        script: cd ios && pod install --repo-update
 
       - name: Preparar llavero y bajar/crear signing files
         script: |
