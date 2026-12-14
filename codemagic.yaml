@@ -22,11 +22,12 @@ workflows:
       - name: Verificar dart-defines configurados
         script: |
           MISSING=""
-          [ -z "${SUPABASE_URL:-}" ]          && MISSING="$MISSING SUPABASE_URL"
-          [ -z "${SUPABASE_ANON_KEY:-}" ]     && MISSING="$MISSING SUPABASE_ANON_KEY"
-          [ -z "${MIXPANEL_TOKEN:-}" ]        && MISSING="$MISSING MIXPANEL_TOKEN"
-          [ -z "${ADMIN_UID:-}" ]             && MISSING="$MISSING ADMIN_UID"
-          [ -z "${REVENUECAT_APPLE_KEY:-}" ] && MISSING="$MISSING REVENUECAT_APPLE_KEY"
+          [ -z "${SUPABASE_URL:-}" ]            && MISSING="$MISSING SUPABASE_URL"
+          [ -z "${SUPABASE_ANON_KEY:-}" ]       && MISSING="$MISSING SUPABASE_ANON_KEY"
+          [ -z "${MIXPANEL_TOKEN:-}" ]          && MISSING="$MISSING MIXPANEL_TOKEN"
+          [ -z "${ADMIN_UID:-}" ]               && MISSING="$MISSING ADMIN_UID"
+          [ -z "${REVENUECAT_APPLE_KEY:-}" ]    && MISSING="$MISSING REVENUECAT_APPLE_KEY"
+          [ -z "${CERTIFICATE_PRIVATE_KEY:-}" ] && MISSING="$MISSING CERTIFICATE_PRIVATE_KEY"
 
           if [ -n "$MISSING" ]; then
             echo "ERROR: Variables de entorno faltantes en Codemagic:"
@@ -48,14 +49,28 @@ workflows:
         script: |
           set -e
           keychain initialize
-          # Generamos private key y la pasamos a fetch-signing-files
-          # via env var CERTIFICATE_PRIVATE_KEY. Con --create, el CLI:
-          #   1) sube la public key a App Store Connect
-          #   2) crea un nuevo Distribution cert ligado a esta key
-          #   3) crea/baja un provisioning profile para com.gymgram.fit
-          #   4) deja el cert + key en el keychain para firmar
-          openssl genrsa -out /tmp/dist_private_key.pem 2048
-          export CERTIFICATE_PRIVATE_KEY="$(cat /tmp/dist_private_key.pem)"
+          # CERTIFICATE_PRIVATE_KEY debe estar definida como secret en Codemagic
+          # (grupo `secure`) con una private key RSA 2048 PEM estable. Al ser
+          # persistente, Apple vincula el Distribution cert a esta key UNA VEZ
+          # y las siguientes corridas lo reutilizan.
+          #
+          # Setup inicial (una vez, local en tu máquina):
+          #   openssl genrsa -out dist_private_key.pem 2048
+          #   cat dist_private_key.pem
+          # Copia el bloque -----BEGIN RSA PRIVATE KEY----- completo y pégalo
+          # en Codemagic → App settings → Environment variables → grupo
+          # `secure` → variable CERTIFICATE_PRIVATE_KEY (marcar como secret).
+          #
+          # fetch-signing-files --create es idempotente respecto a la key:
+          #   · Si Apple no tiene cert ligado a esta key → lo crea.
+          #   · Si ya existe cert con esta key → lo reutiliza sin pedir uno
+          #     nuevo (no vuelve al 409 que teníamos al generar una key nueva
+          #     en cada corrida).
+          if [ -z "${CERTIFICATE_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: CERTIFICATE_PRIVATE_KEY no está definida."
+            echo "Setup: ver comentario en este paso del codemagic.yaml."
+            exit 1
+          fi
           app-store-connect fetch-signing-files com.gymgram.fit \
             --type IOS_APP_STORE \
             --create
