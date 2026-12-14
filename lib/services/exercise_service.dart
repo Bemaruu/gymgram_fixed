@@ -82,7 +82,7 @@ class ExerciseService {
     if (safeQuery.isEmpty) return const [];
     final result = await _client
         .from('exercise_catalog')
-        .select('id, name_es, muscle_group_primary')
+        .select('id, name_es, muscle_group_primary, media_url')
         .eq('is_active', true)
         .ilike('name_es', '%$safeQuery%')
         .order('name_es')

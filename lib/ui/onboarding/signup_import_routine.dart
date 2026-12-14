@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import '../../core/app_colors.dart';
 import '../../core/input_sanitizers.dart';
@@ -432,6 +433,7 @@ class _SignupImportRoutineState extends State<SignupImportRoutine> {
     final duration = e['duration_minutes']?.toString() ?? '';
     final distance = e['distance']?.toString() ?? '';
     final notes = e['optional_notes']?.toString() ?? '';
+    final mediaUrl = e['media_url']?.toString();
     final detail = isCardio
         ? '$duration min${distance.isNotEmpty ? '  •  $distance' : ''}'
         : '$sets series × $reps  •  Descanso ${rest}s';
@@ -452,15 +454,19 @@ class _SignupImportRoutineState extends State<SignupImportRoutine> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: AppColors.primary.withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(Icons.fitness_center, color: AppColors.primary),
-          ),
+          (mediaUrl != null && mediaUrl.isNotEmpty)
+              ? ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: CachedNetworkImage(
+                    imageUrl: mediaUrl,
+                    width: 44,
+                    height: 44,
+                    fit: BoxFit.cover,
+                    placeholder: (_, __) => _thumbFallback(),
+                    errorWidget: (_, __, ___) => _thumbFallback(),
+                  ),
+                )
+              : _thumbFallback(),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -493,6 +499,18 @@ class _SignupImportRoutineState extends State<SignupImportRoutine> {
       ),
     );
   }
+
+  Widget _thumbFallback() {
+    return Container(
+      width: 44,
+      height: 44,
+      decoration: BoxDecoration(
+        color: AppColors.primary.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Icon(Icons.fitness_center, color: AppColors.primary),
+    );
+  }
 }
 
 class _AddExerciseSheet extends StatefulWidget {
@@ -514,6 +532,7 @@ class _AddExerciseSheetState extends State<_AddExerciseSheet> {
   int _restSeconds = 60;
   int _durationMinutes = 20;
   String? _exerciseId;
+  String? _mediaUrl;
   Timer? _debounce;
   List<Map<String, dynamic>> _suggestions = const [];
 
@@ -566,7 +585,10 @@ class _AddExerciseSheetState extends State<_AddExerciseSheet> {
     // Si el usuario edita el texto después de elegir un canónico,
     // se invalida el match.
     if (_exerciseId != null) {
-      setState(() => _exerciseId = null);
+      setState(() {
+        _exerciseId = null;
+        _mediaUrl = null;
+      });
     }
     _debounce?.cancel();
     final q = value.trim();
@@ -595,6 +617,7 @@ class _AddExerciseSheetState extends State<_AddExerciseSheet> {
     setState(() {
       _name.text = name;
       _exerciseId = id;
+      _mediaUrl = row['media_url']?.toString();
       _suggestions = const [];
       if (mapped != null) _muscleGroup = mapped;
     });
@@ -609,6 +632,7 @@ class _AddExerciseSheetState extends State<_AddExerciseSheet> {
       'optional_notes': InputSanitizers.cleanOptional(_notes.text, maxLen: 160),
       'exercise_id': _exerciseId,
       'is_custom': _exerciseId == null,
+      if (_mediaUrl != null && _mediaUrl!.isNotEmpty) 'media_url': _mediaUrl,
     };
     if (_isCardio) {
       base['duration_minutes'] = _durationMinutes;

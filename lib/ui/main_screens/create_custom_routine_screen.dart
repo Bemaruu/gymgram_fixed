@@ -1,3 +1,4 @@
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import '../../services/routine_service.dart';
 import '../../services/supabase_service.dart';
@@ -57,6 +58,7 @@ class _CreateCustomRoutineScreenState
               sets: (exercise['_sets'] as int?) ?? 3,
               reps: (exercise['_reps'] as String?) ?? '8-12',
               restSeconds: 60,
+              mediaUrl: exercise['media_url'] as String?,
             ));
           });
         },
@@ -347,15 +349,19 @@ class _CreateCustomRoutineScreenState
       ),
       child: Row(
         children: [
-          Container(
-            width: 48,
-            height: 48,
-            decoration: BoxDecoration(
-              color: const Color(0xFF00BFFF).withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: const Icon(Icons.fitness_center, color: Color(0xFF00BFFF)),
-          ),
+          (e.mediaUrl != null && e.mediaUrl!.isNotEmpty)
+              ? ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: CachedNetworkImage(
+                    imageUrl: e.mediaUrl!,
+                    width: 48,
+                    height: 48,
+                    fit: BoxFit.cover,
+                    placeholder: (_, __) => _thumbFallback(),
+                    errorWidget: (_, __, ___) => _thumbFallback(),
+                  ),
+                )
+              : _thumbFallback(),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -383,6 +389,18 @@ class _CreateCustomRoutineScreenState
       ),
     );
   }
+
+  Widget _thumbFallback() {
+    return Container(
+      width: 48,
+      height: 48,
+      decoration: BoxDecoration(
+        color: const Color(0xFF00BFFF).withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: const Icon(Icons.fitness_center, color: Color(0xFF00BFFF)),
+    );
+  }
 }
 
 class _ExerciseEntry {
@@ -391,6 +409,7 @@ class _ExerciseEntry {
   final int sets;
   final String reps;
   final int restSeconds;
+  final String? mediaUrl;
 
   const _ExerciseEntry({
     required this.name,
@@ -398,5 +417,6 @@ class _ExerciseEntry {
     required this.sets,
     required this.reps,
     required this.restSeconds,
+    this.mediaUrl,
   });
 }
