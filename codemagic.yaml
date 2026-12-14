@@ -36,6 +36,13 @@ workflows:
           fi
           echo "Variables de entorno configuradas."
 
+      - name: Deshabilitar Swift Package Manager
+        # Flutter habilitó SPM por default y choca con CocoaPods: ambos
+        # intentan producir Sentry.framework. Desactivamos SPM para que
+        # solo CocoaPods maneje las deps iOS (donde tenemos el pin de
+        # Sentry 8.36 para evitar el breaking de SentryBinaryImageCache).
+        script: flutter config --no-enable-swift-package-manager
+
       - name: Flutter pub get
         script: flutter pub get
 
