@@ -31,6 +31,14 @@ target 'Runner' do
   use_modular_headers!
 
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+
+  # Pin Sentry Cocoa a <8.37 porque la 8.37 removió SentryBinaryImageCache.image,
+  # que sentry_flutter 8.14.2 (último de la 8.x) todavía usa en
+  # SentryFlutterPlugin.swift:265. Con 8.36.x compila OK. Quitar este pin
+  # cuando Dart suba sentry_flutter a 9.x o publique un 8.14.3+ compatible.
+  pod 'Sentry', '~> 8.36.0'
+  pod 'SentryPrivate', '~> 8.36.0'
+
   target 'RunnerTests' do
     inherit! :search_paths
   end
