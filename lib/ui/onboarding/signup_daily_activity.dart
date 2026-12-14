@@ -59,11 +59,9 @@ class _SignupDailyActivityState extends State<SignupDailyActivity> {
             text: 'Siguiente',
             onPressed: _activity != null ? _onNext : null,
           ),
-          OnboardingSkipLink(
-            userData: userData,
-            defaults: const {'dailyActivityLevel': 'moderate'},
-            nextRoute: OnboardingFlow.nextRoute(_route, userData) ?? '/',
-          ),
+          // Sin SkipLink: la nutricionista validó que este dato es necesario
+          // para el factor de actividad. Saltarlo con default 'moderate'
+          // sobreestimaba el gasto en usuarios sedentarios reales.
           const OnboardingBackLink(),
         ],
       ),

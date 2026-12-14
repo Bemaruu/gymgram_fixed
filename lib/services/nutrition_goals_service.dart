@@ -1,10 +1,17 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'nutrition_calculator.dart';
+
 /// Objetivos nutricionales del usuario (un registro por usuario).
 /// Persistido en `nutrition_goals` (ver migracion 20260518000002).
 class NutritionGoalsService {
   static final NutritionGoalsService instance = NutritionGoalsService._();
   NutritionGoalsService._();
+
+  // Bump cuando cambie el algoritmo de NutritionCalculator. Se persiste en
+  // nutrition_computation_log para que una auditoría pueda reproducir el
+  // resultado con la versión correcta del método.
+  static const String algoVersion = 'v2026-12-14-post-nutri-signoff';
 
   final _client = Supabase.instance.client;
   String? get _uid => _client.auth.currentUser?.id;
@@ -86,5 +93,62 @@ class NutritionGoalsService {
     } catch (_) {}
 
     return false;
+  }
+
+  /// Promedio real de días entrenados/semana en los últimos 28 días.
+  /// Devuelve null si el usuario tiene <14 días de histórico (fallback a
+  /// available_days declarado). Refleja la práctica real, no la intención.
+  Future<double?> getAvgTrainingDaysPerWeek() async {
+    final uid = _uid;
+    if (uid == null) return null;
+    try {
+      final res = await _client.rpc(
+        'get_training_days_28d',
+        params: {'p_user_id': uid},
+      );
+      if (res == null) return null;
+      if (res is num) return res.toDouble();
+      return double.tryParse('$res');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Persiste un snapshot completo del cálculo nutricional. Permite reproducir
+  /// y auditar cualquier recomendación pasada. Sin bloqueo: si falla, el plan
+  /// se genera igual (es telemetría, no camino crítico).
+  Future<void> logComputation({
+    required NutritionResult result,
+    required Map<String, dynamic> inputs,
+    List<String>? coherenceWarnings,
+  }) async {
+    final uid = _uid;
+    if (uid == null) return;
+    try {
+      await _client.from('nutrition_computation_log').insert({
+        'user_id': uid,
+        'algo_version': algoVersion,
+        'inputs': inputs,
+        'bmr': result.bmr,
+        'maintenance_kcal': result.maintenanceCalories,
+        'activity_factor': result.activityFactorUsed,
+        'goal_for_calc': result.goalForCalc,
+        'adjustment_kcal': result.calorieAdjustment,
+        'recommended_kcal': result.recommendedCalories,
+        'protein_g': result.proteinGrams,
+        'carbs_g': result.carbsGrams,
+        'fat_g': result.fatsGrams,
+        'fiber_g': result.fiberGrams,
+        'sodium_max_mg': result.sodiumMaxMg,
+        'water_target_ml': result.waterMl,
+        'expired_without_renewal': result.expiredWithoutRenewal,
+        'safety_override_applied': result.safetyOverrideApplied,
+        'coherence_warnings': coherenceWarnings == null || coherenceWarnings.isEmpty
+            ? null
+            : coherenceWarnings,
+      });
+    } catch (_) {
+      // Telemetría best-effort.
+    }
   }
 }

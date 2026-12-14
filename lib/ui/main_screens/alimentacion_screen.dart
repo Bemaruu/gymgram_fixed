@@ -15,6 +15,7 @@ import '../../services/analytics_service.dart';
 import '../../services/food_scan_service.dart';
 import '../../services/food_service.dart';
 import '../../services/nutrition_calculator.dart';
+import '../../services/nutrition_coherence_service.dart';
 import '../../services/nutrition_goals_service.dart';
 import '../../services/single_flight.dart';
 import '../../services/subscription_service.dart';
@@ -23,6 +24,8 @@ import '../../services/water_service.dart';
 import '../../widgets/food_icon.dart';
 import '../shared/daily_dashboard.dart';
 import '../shared/first_use_disclaimer_modal.dart';
+import 'settings/sheets/change_goal_sheet.dart';
+import '../../core/onboarding_constants.dart';
 import 'food_scan_animation_screen.dart';
 import 'food_search_screen.dart';
 import 'nutrition_food_tile.dart';
@@ -77,7 +80,14 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
   int _age = 30;
   double _height = 170.0;
   int _trainingDaysPerWeek = 3;
-  String _dailyActivityLevel = DailyActivityLevel.moderate;
+  // Días reales promedio/sem desde workout_logs 28d. null = <14d histórico.
+  double? _trainingDaysReal;
+  // null si el usuario aún no respondió el onboarding NEAT. Mientras tanto
+  // la UI pide completar y el calc usa el default conservador (sedentary).
+  String? _dailyActivityLevel;
+  // Preferencia dietaria normalizada para el calculador ('vegana', 'vegetariana',
+  // 'proteica', 'normal'). Derivada de user_onboarding_data.food_preferences.
+  String _dietPref = 'normal';
   bool _eatingDisorderRisk = false;
   // Plazo del objetivo (3/6/12 meses) y si ya venció → mantenimiento auto.
   int? _goalTimeframeMonths;
@@ -91,6 +101,9 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
   // Si food_preferences incluye 'vegan'/'vegana', mostramos warning B12
   // (NIH DRI: la B12 no se obtiene de fuentes 100% vegetales).
   bool _isVegan = false;
+  // Warnings de coherencia emitidos por el último cálculo. No bloquean el
+  // plan; la UI los muestra como banners informativos.
+  List<CoherenceWarning> _coherenceWarnings = const [];
 
   static const _mealOrder = ['breakfast', 'lunch', 'dinner', 'snack'];
   static const _mealLabel = {
@@ -156,10 +169,11 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
     final request = ++_profileRequest;
     unawaited(_loadDailyLogs(_selectedDate));
     try {
-      final (profile, onboarding, water) = await (
+      final (profile, onboarding, water, trainingDaysReal) = await (
         SupabaseService.instance.getRawMyProfile(),
         SupabaseService.instance.getOnboardingData(),
         WaterService.instance.getGlassesToday(),
+        NutritionGoalsService.instance.getAvgTrainingDaysPerWeek(),
       ).wait;
 
       final goal =
@@ -190,24 +204,44 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
 
       final rawDays =
           (onboarding?['available_days'] as List?)?.cast<String>() ?? [];
-      final trainingDaysPerWeek =
+      final declaredTrainingDays =
           rawDays.isEmpty ? 3 : rawDays.length.clamp(1, 7);
+      // Promedio real últimos 28d (null si <14d histórico). Prefiere la
+      // realidad sobre la declaración, pero nunca excede lo declarado
+      // (evita sobreestimar factor por rachas).
+      final effectiveTrainingDays = trainingDaysReal == null
+          ? declaredTrainingDays
+          : trainingDaysReal.round().clamp(0, declaredTrainingDays);
       final mealsPerDay =
           (onboarding?['meals_per_day'] as num?)?.toInt().clamp(2, 6) ?? 4;
 
+      // NEAT (daily_activity_level) viene explícito. null = onboarding
+      // incompleto → UI pide completar y el calc usa default conservador.
       final dailyActivityLevel =
-          (onboarding?['daily_activity_level'] as String?) ??
-          DailyActivityLevel.moderate;
+          onboarding?['daily_activity_level'] as String?;
 
       final cookingTime = onboarding?['cooking_time_preference'] as String?;
       final eatingDisorderRisk = profile?['eating_disorder_risk'] == true;
       final foodPrefs =
           (onboarding?['food_preferences'] as List?)?.cast<String?>() ??
           const [];
-      final isVegan = foodPrefs.any((p) {
-        final s = (p ?? '').toLowerCase();
-        return s == 'vegan' || s == 'vegana';
-      });
+      final normalizedPrefs = foodPrefs
+          .map((p) => (p ?? '').toLowerCase())
+          .toSet();
+      final isVegan = normalizedPrefs.any((s) => s == 'vegan' || s == 'vegana');
+      // Normaliza a la etiqueta que espera NutritionCalculator._macros.
+      // 'high_protein' → 'proteica' empuja proteína al tope validado por la
+      // nutricionista (30% cap). Vegan prima sobre vegetariana.
+      final String dietPref;
+      if (isVegan) {
+        dietPref = 'vegana';
+      } else if (normalizedPrefs.any((s) => s == 'vegetarian' || s == 'vegetariana')) {
+        dietPref = 'vegetariana';
+      } else if (normalizedPrefs.contains('high_protein')) {
+        dietPref = 'proteica';
+      } else {
+        dietPref = 'normal';
+      }
       final countryCode = CountryUtils.normalize(
         profile?['country_code'] as String? ??
             onboarding?['country_code'] as String?,
@@ -223,8 +257,10 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
         _targetWeight = targetWeight;
         _age = age;
         _height = height;
-        _trainingDaysPerWeek = trainingDaysPerWeek;
+        _trainingDaysPerWeek = effectiveTrainingDays;
+        _trainingDaysReal = trainingDaysReal;
         _dailyActivityLevel = dailyActivityLevel;
+        _dietPref = dietPref;
         _goalTimeframeMonths = timeframeMonths;
         _goalExpired = goalExpired;
         _mealsPerDay = mealsPerDay;
@@ -284,6 +320,10 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
 
     // Targets nutricionales (locales, deterministas).
     final effectiveTarget = _targetWeight > 0 ? _targetWeight : _weight;
+    // NEAT null = onboarding incompleto → asumimos SEDENTARY (conservador,
+    // no sobrealimenta) mientras la UI pide al usuario completar el dato.
+    final effectiveActivity =
+        _dailyActivityLevel ?? DailyActivityLevel.sedentary;
     final nutrition = NutritionCalculator.calculate(
       gender: _gender,
       age: _age,
@@ -292,10 +332,18 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
       targetWeightKg: effectiveTarget,
       fitnessGoal: _goal,
       trainingDaysPerWeek: _trainingDaysPerWeek,
-      dailyActivityLevel: _dailyActivityLevel,
+      dailyActivityLevel: effectiveActivity,
+      dietPref: _dietPref,
       eatingDisorderRisk: _eatingDisorderRisk,
       goalTimeframeMonths: _goalTimeframeMonths,
       goalExpired: _goalExpired,
+    );
+    // Evalúa coherencia goal×target×plazo (warnings no bloqueantes).
+    final coherenceWarnings = NutritionCoherenceService.evaluate(
+      fitnessGoal: _goal,
+      weightKg: _weight,
+      targetWeightKg: effectiveTarget,
+      goalTimeframeMonths: _goalTimeframeMonths,
     );
 
     final plan = <String, dynamic>{
@@ -314,6 +362,8 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
       'fiber_grams': nutrition.fiberGrams,
       'water_ml': nutrition.waterMl,
       'sodium_max_mg': nutrition.sodiumMaxMg,
+      'expired_without_renewal': nutrition.expiredWithoutRenewal,
+      'safety_override_applied': nutrition.safetyOverrideApplied,
       'disclaimer': _disclaimerText,
       'week_index': weekIndex,
       'cooking_time': _cookingTime,
@@ -324,6 +374,7 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
         _weekPlanFlight.isInFlight((epoch, weekIndex));
     setState(() {
       _plan = plan;
+      _coherenceWarnings = coherenceWarnings;
       _loadingPlan = needsPlan;
       _items = needsPlan
           ? []
@@ -331,6 +382,28 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
       _reconcilePlanChecks();
     });
     if (!needsPlan) return;
+
+    // Persist audit snapshot (best-effort; no bloquea el plan).
+    unawaited(NutritionGoalsService.instance.logComputation(
+      result: nutrition,
+      inputs: {
+        'gender': _gender,
+        'age': _age,
+        'weight_kg': _weight,
+        'height_cm': _height,
+        'target_weight_kg': effectiveTarget,
+        'fitness_goal': _goal,
+        'goal_timeframe_months': _goalTimeframeMonths,
+        'goal_expired': _goalExpired,
+        'training_days_declared': _trainingDaysPerWeek,
+        'training_days_real': _trainingDaysReal,
+        'daily_activity_level': _dailyActivityLevel,
+        'daily_activity_effective': effectiveActivity,
+        'diet_pref': _dietPref,
+        'eating_disorder_risk': _eatingDisorderRisk,
+      },
+      coherenceWarnings: coherenceWarnings.map((w) => w.code).toList(),
+    ));
 
     // The weekly generator reads the same targets stored for this account.
     final goalsReady = await _persistNutritionGoals(nutrition);
@@ -971,6 +1044,12 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
           if (_eatingDisorderRisk)
             SliverToBoxAdapter(child: _buildSafetyInfoBanner()),
           if (_isVegan) SliverToBoxAdapter(child: _buildVeganB12Banner()),
+          if (_dailyActivityLevel == null && !_loadingProfile)
+            SliverToBoxAdapter(child: _buildNeatMissingBanner()),
+          if (_plan?['expired_without_renewal'] == true)
+            SliverToBoxAdapter(child: _buildExpiredGoalBanner()),
+          for (final w in _coherenceWarnings)
+            SliverToBoxAdapter(child: _buildCoherenceBanner(w)),
 
           // Tarjeta de calorías + macros
           if (_plan != null) SliverToBoxAdapter(
@@ -1105,6 +1184,217 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
     );
   }
 
+  // Banner: usuario antiguo sin daily_activity_level respondido. Mientras
+  // tanto el cálculo usa SEDENTARY (conservador). Al completar, recarga.
+  Widget _buildNeatMissingBanner() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      child: Material(
+        color: Colors.orange.shade50,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          onTap: _promptDailyActivity,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.orange.shade200),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.warning_amber_rounded,
+                    size: 18, color: Colors.orange.shade800),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Nos falta un dato para ajustar tus calorías',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.orange.shade900,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Cuéntanos cómo es tu día fuera del gimnasio. Hasta '
+                        'entonces usamos un cálculo conservador.',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Colors.orange.shade900,
+                          height: 1.3,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(Icons.chevron_right, color: Colors.orange.shade700),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Banner: plazo del objetivo venció y el plan pasó a mantenimiento.
+  // Reemplaza el flip silencioso anterior.
+  Widget _buildExpiredGoalBanner() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      child: Material(
+        color: Colors.amber.shade50,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          onTap: _promptRenewGoal,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.amber.shade300),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.hourglass_bottom,
+                    size: 18, color: Colors.amber.shade800),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'El plazo de tu objetivo venció',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.amber.shade900,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        'Mientras tanto estás en mantenimiento. Renueva tu '
+                        'objetivo para volver a un plan de pérdida, ganancia '
+                        'o recomposición.',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Colors.amber.shade900,
+                          height: 1.3,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(Icons.chevron_right, color: Colors.amber.shade700),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCoherenceBanner(CoherenceWarning w) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: Colors.yellow.shade50,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.yellow.shade300),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.info_outline, size: 18, color: Colors.amber.shade900),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    w.title,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.brown.shade900,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    w.message,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: Colors.brown.shade800,
+                      height: 1.3,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _promptRenewGoal() async {
+    final selected = await ChangeGoalSheet.show(context, _goal);
+    if (!mounted) return;
+    if (selected != null) {
+      setState(() {
+        _loadingProfile = true;
+        _planRequest++;
+        _weekEpoch++;
+        _weekMenu = null;
+        _planRevision = null;
+        _weekPlanIndex = null;
+      });
+      await _load();
+    }
+  }
+
+  Future<void> _promptDailyActivity() async {
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: AppColors.settingsSurface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => const _DailyActivityPickerSheet(),
+    );
+    if (!mounted || selected == null) return;
+    final uid = _userId;
+    if (uid == null) return;
+    try {
+      await Supabase.instance.client
+          .from('user_onboarding_data')
+          .update({'daily_activity_level': selected})
+          .eq('user_id', uid);
+    } catch (e) {
+      debugPrint('save daily_activity_level error: $e');
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _dailyActivityLevel = selected;
+      _savedGoalsSig = null; // fuerza re-persist de goals
+      _planRequest++;
+      _weekEpoch++;
+      _weekMenu = null;
+      _planRevision = null;
+      _weekPlanIndex = null;
+    });
+    await _generatePlan();
+  }
+
   Widget _buildSafetyInfoBanner() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -1130,6 +1420,120 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
                   fontSize: 13,
                   color: Colors.blue.shade700,
                   height: 1.35,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DailyActivityPickerSheet extends StatefulWidget {
+  const _DailyActivityPickerSheet();
+
+  @override
+  State<_DailyActivityPickerSheet> createState() =>
+      _DailyActivityPickerSheetState();
+}
+
+class _DailyActivityPickerSheetState extends State<_DailyActivityPickerSheet> {
+  String? _selected;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.white24,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              '¿Cómo es tu actividad fuera del gimnasio?',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Nos ayuda a estimar mejor tus calorías.',
+              style: TextStyle(color: Colors.white60, fontSize: 13),
+            ),
+            const SizedBox(height: 14),
+            for (final o in OnboardingCatalogs.dailyActivity)
+              InkWell(
+                onTap: () => setState(() => _selected = o.value),
+                borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                  decoration: BoxDecoration(
+                    color: AppColors.settingsElevated,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: _selected == o.value
+                          ? AppColors.primary
+                          : Colors.transparent,
+                      width: 1.5,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          o.label,
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 14.5),
+                        ),
+                      ),
+                      Icon(
+                        _selected == o.value
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_unchecked,
+                        color: _selected == o.value
+                            ? AppColors.primary
+                            : Colors.white38,
+                        size: 22,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              height: 50,
+              child: ElevatedButton(
+                onPressed: _selected == null
+                    ? null
+                    : () => Navigator.pop(context, _selected),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.primary,
+                  foregroundColor: AppColors.deepBlue,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                ),
+                child: const Text(
+                  'Guardar',
+                  style:
+                      TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
                 ),
               ),
             ),

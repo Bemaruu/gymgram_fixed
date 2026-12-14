@@ -27,6 +27,15 @@ class NutritionResult {
   final int waterMl;
   // Sodio máximo: NIH DRI = 2300 mg/día (1500 si hipertensión declarada).
   final int sodiumMaxMg;
+  // Objetivo efectivo usado para el cálculo (post-safety, post-expired).
+  // Ej.: si plazo vencido y goal era RECOMPOSITION, acá viene 'MAINTAIN'.
+  final String goalForCalc;
+  // True si el plazo del objetivo venció y el plan pasó a mantenimiento.
+  // La UI debe surface un banner "Renueva tu objetivo"; NO se oculta.
+  final bool expiredWithoutRenewal;
+  // True si eating_disorder_risk forzó MAINTAIN silencioso. La UI muestra
+  // el _buildSafetyInfoBanner existente.
+  final bool safetyOverrideApplied;
 
   const NutritionResult({
     required this.bmr,
@@ -43,6 +52,9 @@ class NutritionResult {
     required this.fiberGrams,
     required this.waterMl,
     required this.sodiumMaxMg,
+    required this.goalForCalc,
+    required this.expiredWithoutRenewal,
+    required this.safetyOverrideApplied,
   });
 }
 
@@ -112,22 +124,26 @@ class NutritionCalculator {
     // de proteína. null o plazo vencido usan el ritmo por defecto.
     final pace = _paceFor(goalExpired ? null : goalTimeframeMonths);
 
-    // Al vencer el plazo: mantenimiento puro (sostener peso actual), ignorando
-    // el peso objetivo para no seguir prescribiendo déficit/superávit.
-    final weightDiff =
-        goalExpired ? 0.0 : (targetWeightKg - weightKg); // neg = bajar de peso
-
-    // Safety override silencioso para evitar prescribir deficit en perfiles
-    // con riesgo declarado en onboarding. El plazo vencido también fuerza
-    // mantenimiento.
+    // Safety override para evitar prescribir deficit en perfiles con riesgo
+    // declarado en onboarding, y mantenimiento forzado por plazo vencido.
+    // Ambos se surface como flags en NutritionResult para que la UI muestre
+    // el estado real (no silencioso) al usuario.
     final normalizedGoal = fitnessGoal.toUpperCase();
+    final safetyOverride = eatingDisorderRisk &&
+        (normalizedGoal == 'LOSE_WEIGHT' || normalizedGoal == 'CUTTING');
     final goalForCalc = goalExpired
         ? 'MAINTAIN'
-        : (eatingDisorderRisk &&
-                (normalizedGoal == 'LOSE_WEIGHT' ||
-                    normalizedGoal == 'CUTTING'))
+        : safetyOverride
             ? 'MAINTAIN'
             : normalizedGoal;
+
+    // Al vencer el plazo O al activarse safety: mantenimiento puro
+    // (sostener peso actual), ignorando el peso objetivo para no seguir
+    // prescribiendo déficit/superávit por la rama default de MAINTAIN
+    // cuando weightDiff != 0.
+    final weightDiff = (goalExpired || safetyOverride)
+        ? 0.0
+        : (targetWeightKg - weightKg); // neg = bajar de peso
 
     // 1. Metabolismo basal (Mifflin-St Jeor)
     final bmr = _bmr(
@@ -210,6 +226,9 @@ class NutritionCalculator {
       fiberGrams: fiber,
       waterMl: water,
       sodiumMaxMg: sodium,
+      goalForCalc: goalForCalc,
+      expiredWithoutRenewal: goalExpired,
+      safetyOverrideApplied: safetyOverride,
     );
   }
 
