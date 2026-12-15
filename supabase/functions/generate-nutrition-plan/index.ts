@@ -256,9 +256,14 @@ type Tolerance = {
   sodiumMaxPct: number;
 };
 
+// 3er tier (0.22 / 0.80) habilita 3 meses: los targets kcal/macros del método
+// ya están clampados a pisos seguros, aquí solo se ensancha la rigidez con que
+// la composición de recetas los aproxima. En safeMode (eating_disorder_risk o
+// floor aplicado), kcalMin sigue siendo >= target → nunca subaliman.
 const TOLERANCES: Tolerance[] = [
   { dailyKcalPct: 0.12, proteinMinPct: 0.90, weeklyKcalPct: 0.05, fiberMinPct: 0.80, sodiumMaxPct: 1.15 },
   { dailyKcalPct: 0.18, proteinMinPct: 0.85, weeklyKcalPct: 0.10, fiberMinPct: 0.70, sodiumMaxPct: 1.30 },
+  { dailyKcalPct: 0.22, proteinMinPct: 0.80, weeklyKcalPct: 0.15, fiberMinPct: 0.60, sodiumMaxPct: 1.40 },
 ];
 
 function dayTotals(day: DayPlan) {

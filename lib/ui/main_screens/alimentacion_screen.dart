@@ -56,6 +56,9 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
   int? _weekPlanIndex;
   String? _weekPlanError;
   bool _canRetryWeekPlan = true;
+  // true cuando el fallo del plan viene de targets inalcanzables para el banco
+  // (p.ej. plazo muy agresivo). Reintentar es inútil; ofrecemos cambiar plazo.
+  bool _suggestChangeGoal = false;
   int _weekEpoch = 0;
   final SingleFlight<(int, int)> _weekPlanFlight = SingleFlight<(int, int)>();
   // Mapea la unidad del plan al id de su food_log registrado.
@@ -479,6 +482,7 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
     _planRevision = null;
     _swapsLoaded = false;
     _weekPlanError = null;
+    _suggestChangeGoal = false;
     final limits = _nutritionLimits;
     final userId = _userId;
     final client = Supabase.instance.client;
@@ -547,12 +551,15 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
 
   void _setWeekPlanError(int status, Object? data) {
     final code = data is Map ? data['code'] : null;
-    _canRetryWeekPlan = code != 'nutrition_review_required' && status != 429;
+    _canRetryWeekPlan = code != 'nutrition_review_required' &&
+        code != 'nutrition_plan_invalid' &&
+        status != 429;
+    _suggestChangeGoal = code == 'nutrition_plan_invalid';
     _weekPlanError = switch (code) {
       'nutrition_review_required' =>
         'No podemos generar un plan automático con tus restricciones actuales. Puedes seguir registrando tus comidas.',
       'nutrition_plan_invalid' =>
-        'No encontramos un plan que cumpliera tus metas para toda la semana.',
+        'Con tu plazo actual no podemos armar una semana completa dentro de rangos seguros. Prueba un plazo más gradual (6 o 12 meses).',
       'nutrition_context_changed' =>
         'Tus datos cambiaron mientras se preparaba el plan. Reintenta.',
       'nutrition_plan_in_progress' =>
@@ -1084,6 +1091,7 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
                   ? _NutritionPlanUnavailable(
                       message: _weekPlanError!,
                       onRetry: _canRetryWeekPlan ? _retryWeekPlan : null,
+                      onChangeGoal: _suggestChangeGoal ? _promptRenewGoal : null,
                     )
                   : _PlanSection(
                       plan: _plan,
@@ -2090,11 +2098,13 @@ class _NutritionPlanUnavailable extends StatelessWidget {
   const _NutritionPlanUnavailable({
     required this.message,
     this.onRetry,
+    this.onChangeGoal,
     this.loading = false,
   });
 
   final String message;
   final VoidCallback? onRetry;
+  final VoidCallback? onChangeGoal;
   final bool loading;
 
   @override
@@ -2117,6 +2127,11 @@ class _NutritionPlanUnavailable extends StatelessWidget {
             const SizedBox(height: 12),
             const LinearProgressIndicator(color: dashboardBlue),
           ],
+          if (onChangeGoal != null)
+            TextButton(
+              onPressed: onChangeGoal,
+              child: const Text('Cambiar objetivo / plazo'),
+            ),
           if (onRetry != null)
             TextButton(onPressed: onRetry, child: const Text('Reintentar')),
         ],

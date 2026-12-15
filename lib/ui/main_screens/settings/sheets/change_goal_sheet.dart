@@ -163,16 +163,28 @@ class _ChangeGoalSheetState extends State<ChangeGoalSheet> {
                 ),
               ),
             ),
-            const SizedBox(height: 16),
-            const Text(
-              'Cambiar objetivo',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontWeight: FontWeight.w600,
-              ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Cambiar objetivo',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Cerrar',
+                  onPressed: _saving ? null : () => Navigator.pop(context),
+                  icon: const Icon(Icons.close, color: Colors.white70),
+                  splashRadius: 20,
+                ),
+              ],
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 4),
             if (!_loading) _quotaBanner(),
             const SizedBox(height: 16),
             Stack(

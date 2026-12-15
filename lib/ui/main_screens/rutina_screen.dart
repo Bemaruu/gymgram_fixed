@@ -178,8 +178,9 @@ class _RoutineScreenState extends State<RoutineScreen> {
         _isLoading = false;
       });
 
-      _generateExercises();
-      _checkTodayCompleted();
+      await _generateExercises();
+      if (!mounted) return;
+      await _checkTodayCompleted();
       _maybeShowFirstUseDisclaimer();
     } catch (e) {
       debugPrint('RoutineScreen load error: $e');
@@ -188,8 +189,9 @@ class _RoutineScreenState extends State<RoutineScreen> {
         _availableDays = List.filled(7, true);
         _isLoading = false;
       });
-      _generateExercises();
-      _checkTodayCompleted();
+      await _generateExercises();
+      if (!mounted) return;
+      await _checkTodayCompleted();
     }
   }
 
