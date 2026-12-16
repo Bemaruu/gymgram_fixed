@@ -420,7 +420,7 @@ class _PostWidgetState extends State<PostWidget> with TickerProviderStateMixin {
   late Animation<double> _floatingHeartSize;
 
   // Lista de media (carrusel). Siempre tiene al menos 1 elemento.
-  late final List<({String url, String type})> _media =
+  late final List<({String url, String type, String fit})> _media =
       PostService.mediaOf(widget.post);
 
   // Helpers de acceso al mapa
@@ -624,10 +624,14 @@ class _PostWidgetState extends State<PostWidget> with TickerProviderStateMixin {
       return _FeedCarousel(media: _media);
     }
 
+    final singleFit = (_media.isNotEmpty && _media.first.fit == 'contain')
+        ? BoxFit.contain
+        : BoxFit.cover;
+
     if (isNetwork) {
       return CachedNetworkImage(
         imageUrl: _mediaUrl,
-        fit: BoxFit.cover,
+        fit: singleFit,
         width: double.infinity,
         height: double.infinity,
         placeholder: (_, __) => const Center(
@@ -642,7 +646,7 @@ class _PostWidgetState extends State<PostWidget> with TickerProviderStateMixin {
     if (File(_mediaUrl).existsSync()) {
       return Image.file(
         File(_mediaUrl),
-        fit: BoxFit.cover,
+        fit: singleFit,
         width: double.infinity,
         height: double.infinity,
       );
@@ -1000,7 +1004,7 @@ class _NotifTile extends StatelessWidget {
 // ── Carrusel de imágenes en el feed ───────────────────────────────────────────
 
 class _FeedCarousel extends StatefulWidget {
-  final List<({String url, String type})> media;
+  final List<({String url, String type, String fit})> media;
   const _FeedCarousel({required this.media});
 
   @override
@@ -1037,9 +1041,12 @@ class _FeedCarouselState extends State<_FeedCarousel> {
                     color: Colors.white54, size: 60),
               );
             }
+            final itemFit = widget.media[i].fit == 'contain'
+                ? BoxFit.contain
+                : BoxFit.cover;
             return CachedNetworkImage(
               imageUrl: url,
-              fit: BoxFit.cover,
+              fit: itemFit,
               width: double.infinity,
               height: double.infinity,
               placeholder: (_, __) => const Center(

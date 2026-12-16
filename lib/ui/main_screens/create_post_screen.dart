@@ -17,6 +17,9 @@ class CreatePostScreen extends StatefulWidget {
 class _CreatePostScreenState extends State<CreatePostScreen> {
   // Carrusel de imágenes (máx PostService.maxCarouselImages) o un único video.
   final List<File> _images = [];
+  // Modo de encuadre por imagen: 'cover' (pantalla completa, recorta) o
+  // 'contain' (se ve toda la foto con bordes). Paralelo a _images.
+  final List<String> _fits = [];
   File? _video;
 
   final _captionController = TextEditingController();
@@ -83,6 +86,7 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
     setState(() {
       _video = null; // imágenes y video son excluyentes
       _images.addAll(toAdd);
+      _fits.addAll(List.filled(toAdd.length, 'cover'));
       _previewIndex = _images.length - toAdd.length;
     });
     if (overflow) _snack('Solo se agregaron $remaining; el límite es $_maxImages.');
@@ -96,6 +100,7 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
     if (file != null) {
       setState(() {
         _images.clear();
+        _fits.clear();
         _video = File(file.path);
       });
     }
@@ -104,6 +109,7 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
   void _removeImage(int index) {
     setState(() {
       _images.removeAt(index);
+      if (index < _fits.length) _fits.removeAt(index);
       if (_previewIndex >= _images.length) {
         _previewIndex = _images.isEmpty ? 0 : _images.length - 1;
       }
@@ -118,9 +124,24 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
       if (newIndex > oldIndex) newIndex -= 1;
       final item = _images.removeAt(oldIndex);
       _images.insert(newIndex, item);
+      if (oldIndex < _fits.length) {
+        final f = _fits.removeAt(oldIndex);
+        _fits.insert(newIndex.clamp(0, _fits.length), f);
+      }
       _previewIndex = newIndex;
     });
     if (_previewController.hasClients) _previewController.jumpToPage(newIndex);
+  }
+
+  void _toggleCurrentFit() {
+    if (_images.isEmpty) return;
+    final i = _previewIndex.clamp(0, _images.length - 1);
+    while (_fits.length <= i) {
+      _fits.add('cover');
+    }
+    setState(() {
+      _fits[i] = _fits[i] == 'cover' ? 'contain' : 'cover';
+    });
   }
 
   void _snack(String msg) {
@@ -143,14 +164,15 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
           caption: caption,
         );
       } else {
-        final media = <({String url, String type})>[];
+        final media = <({String url, String type, String fit})>[];
         for (var i = 0; i < _images.length; i++) {
           if (mounted) {
             setState(() => _progressLabel = 'Subiendo ${i + 1}/${_images.length}');
           }
           final url = await PostService.instance
               .uploadMedia(_images[i], mediaType: 'image');
-          media.add((url: url, type: 'image'));
+          final fit = i < _fits.length ? _fits[i] : 'cover';
+          media.add((url: url, type: 'image', fit: fit));
         }
         await PostService.instance
             .createPostWithMedia(media: media, caption: caption);
@@ -296,22 +318,69 @@ class _CreatePostScreenState extends State<CreatePostScreen> {
     }
 
     // Carrusel de imágenes con contador.
+    final currentFit = (_previewIndex < _fits.length
+            ? _fits[_previewIndex]
+            : 'cover') ==
+        'contain';
     return ClipRRect(
       borderRadius: BorderRadius.circular(12),
-      child: SizedBox(
-        height: 280,
+      child: Container(
+        height: 360,
         width: double.infinity,
+        color: Colors.black,
         child: Stack(
           children: [
             PageView.builder(
               controller: _previewController,
               itemCount: _images.length,
               onPageChanged: (i) => setState(() => _previewIndex = i),
-              itemBuilder: (_, i) => Image.file(
-                _images[i],
-                fit: BoxFit.cover,
-                width: double.infinity,
-                height: double.infinity,
+              itemBuilder: (_, i) {
+                final fit = (i < _fits.length ? _fits[i] : 'cover') == 'contain'
+                    ? BoxFit.contain
+                    : BoxFit.cover;
+                return Image.file(
+                  _images[i],
+                  fit: fit,
+                  width: double.infinity,
+                  height: double.infinity,
+                );
+              },
+            ),
+            Positioned(
+              top: 10,
+              left: 10,
+              child: GestureDetector(
+                onTap: _toggleCurrentFit,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: Colors.white24),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        currentFit
+                            ? PhosphorIconsRegular.arrowsOut
+                            : PhosphorIconsRegular.arrowsIn,
+                        size: 14,
+                        color: Colors.white,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        currentFit ? 'Ajustar' : 'Llenar',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
             if (_images.length > 1)

@@ -44,8 +44,14 @@ class PostService {
   /// mapa: feed RPC trae `media` (List), los selects con embed traen
   /// `post_media` (List con `position`), y los posts antiguos solo traen
   /// `media_url`/`media_type`. Siempre devuelve al menos 1 elemento.
-  static List<({String url, String type})> mediaOf(Map<String, dynamic> post) {
-    final result = <({String url, String type})>[];
+  static List<({String url, String type, String fit})> mediaOf(
+      Map<String, dynamic> post) {
+    final result = <({String url, String type, String fit})>[];
+
+    String normFit(dynamic v) {
+      final s = v is String ? v : '';
+      return s == 'contain' ? 'contain' : 'cover';
+    }
 
     final media = post['media'];
     if (media is List && media.isNotEmpty) {
@@ -53,7 +59,11 @@ class PostService {
         if (m is Map) {
           final url = (m['media_url'] as String?) ?? '';
           if (url.isNotEmpty) {
-            result.add((url: url, type: (m['media_type'] as String?) ?? 'image'));
+            result.add((
+              url: url,
+              type: (m['media_type'] as String?) ?? 'image',
+              fit: normFit(m['fit_mode']),
+            ));
           }
         }
       }
@@ -68,7 +78,11 @@ class PostService {
         for (final m in rows) {
           final url = (m['media_url'] as String?) ?? '';
           if (url.isNotEmpty) {
-            result.add((url: url, type: (m['media_type'] as String?) ?? 'image'));
+            result.add((
+              url: url,
+              type: (m['media_type'] as String?) ?? 'image',
+              fit: normFit(m['fit_mode']),
+            ));
           }
         }
       }
@@ -76,7 +90,11 @@ class PostService {
 
     if (result.isEmpty) {
       final url = (post['media_url'] as String?) ?? '';
-      result.add((url: url, type: (post['media_type'] as String?) ?? 'image'));
+      result.add((
+        url: url,
+        type: (post['media_type'] as String?) ?? 'image',
+        fit: 'cover',
+      ));
     }
 
     return result;
@@ -155,9 +173,10 @@ class PostService {
     required String mediaUrl,
     required String mediaType,   // 'image' o 'video'
     required String caption,
+    String fit = 'cover',
   }) async {
     await createPostWithMedia(
-      media: [(url: mediaUrl, type: mediaType)],
+      media: [(url: mediaUrl, type: mediaType, fit: fit)],
       caption: caption,
     );
   }
@@ -168,7 +187,7 @@ class PostService {
   /// post_media en orden. Si la inserción del carrusel falla, el post sigue
   /// existiendo como single (la portada) — nunca queda a medias sin imagen.
   Future<void> createPostWithMedia({
-    required List<({String url, String type})> media,
+    required List<({String url, String type, String fit})> media,
     required String caption,
   }) async {
     final uid = _uid;
@@ -196,6 +215,7 @@ class PostService {
         'media_url': media[i].url,
         'media_type': media[i].type,
         'position': i,
+        'fit_mode': media[i].fit == 'contain' ? 'contain' : 'cover',
       });
     }
     await _client.from('post_media').insert(rows);

@@ -201,7 +201,7 @@ class _PostDetailPageState extends State<_PostDetailPage>
   double? _imageAspectRatio; // relación ancho/alto natural de la primera imagen
   int _carouselIndex = 0;
 
-  late final List<({String url, String type})> _media =
+  late final List<({String url, String type, String fit})> _media =
       PostService.mediaOf(widget.post);
 
   late AnimationController _scaleCtrl;

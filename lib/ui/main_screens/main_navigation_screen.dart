@@ -36,12 +36,24 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _maybeShowBetaWelcome());
   }
 
-  // Muestra la bienvenida de la beta una sola vez por usuario (incluye a los
-  // betatesters que ya estaban registrados antes de esta pantalla).
+  // Muestra la bienvenida de la beta solo a cuentas recien creadas (ventana
+  // de 10 min desde auth.createdAt). Al iniciar sesion en cuentas existentes
+  // no vuelve a aparecer. Ademas se marca en prefs para no mostrarla dos veces
+  // aunque el usuario reabra la app dentro de esa ventana.
   Future<void> _maybeShowBetaWelcome() async {
     if (!kBetaWelcomeEnabled) return;
-    final uid = SupabaseService.instance.currentUserId;
+    final user = SupabaseService.instance.client.auth.currentUser;
+    final uid = user?.id;
     if (uid == null) return;
+    final createdAtStr = user?.createdAt;
+    final createdAt = createdAtStr != null
+        ? DateTime.tryParse(createdAtStr)?.toUtc()
+        : null;
+    if (createdAt == null) return;
+    final ageMinutes =
+        DateTime.now().toUtc().difference(createdAt).inMinutes;
+    if (ageMinutes > 10) return;
+
     final prefs = await SharedPreferences.getInstance();
     final key = 'beta_welcome_seen_$uid';
     if (prefs.getBool(key) == true) return;

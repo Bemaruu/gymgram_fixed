@@ -1320,11 +1320,19 @@ class _RoutineScreenState extends State<RoutineScreen> {
               onPressed: () => _confirmDelete(e),
             )
           else
-            Icon(
-              e.isChecked
-                  ? PhosphorIconsFill.checkCircle
-                  : PhosphorIconsRegular.circle,
-              color: checked ? const Color(0xFF168058) : dashboardMuted,
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _toggleSimpleExercise(e),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                child: Icon(
+                  e.isChecked
+                      ? PhosphorIconsFill.checkCircle
+                      : PhosphorIconsRegular.circle,
+                  color: checked ? const Color(0xFF168058) : dashboardMuted,
+                  size: 26,
+                ),
+              ),
             ),
         ],
       ),

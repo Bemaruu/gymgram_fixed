@@ -533,7 +533,7 @@ class _SetLoggerSheetState extends State<SetLoggerSheet> {
     Navigator.of(context, rootNavigator: true).push(
       PageRouteBuilder(
         opaque: false,
-        barrierColor: Colors.black.withValues(alpha: 0.75),
+        barrierColor: Colors.black,
         transitionDuration: const Duration(milliseconds: 250),
         pageBuilder: (_, __, ___) => _PROverlay(
           weight: weight,
@@ -696,12 +696,14 @@ class _SetLoggerSheetState extends State<SetLoggerSheet> {
           ),
           const SizedBox(height: 12),
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
                 child: _numField(
                   controller: _weightCtrl,
                   focusNode: _weightFocus,
                   label: 'Peso ($_unitLabel)',
+                  hint: '0',
                   allowDecimal: true,
                 ),
               ),
@@ -710,6 +712,7 @@ class _SetLoggerSheetState extends State<SetLoggerSheet> {
                 child: _numField(
                   controller: _repsCtrl,
                   label: 'Reps',
+                  hint: '0',
                   allowDecimal: false,
                 ),
               ),
@@ -789,40 +792,63 @@ class _SetLoggerSheetState extends State<SetLoggerSheet> {
   Widget _numField({
     required TextEditingController controller,
     required String label,
+    required String hint,
     required bool allowDecimal,
     FocusNode? focusNode,
   }) {
-    return TextField(
-      controller: controller,
-      focusNode: focusNode,
-      keyboardType: TextInputType.numberWithOptions(decimal: allowDecimal),
-      inputFormatters: allowDecimal
-          ? [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))]
-          : [FilteringTextInputFormatter.digitsOnly],
-      style: const TextStyle(color: Colors.white, fontSize: 16),
-      cursorColor: AppColors.accentOrange,
-      decoration: InputDecoration(
-        labelText: label,
-        labelStyle: const TextStyle(color: Colors.white54, fontSize: 13),
-        floatingLabelStyle: const TextStyle(
-          color: AppColors.accentOrange,
-          fontSize: 13,
-          fontWeight: FontWeight.w600,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 6),
+          child: Text(
+            label,
+            style: const TextStyle(
+              color: Colors.white70,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.3,
+            ),
+          ),
         ),
-        filled: true,
-        fillColor: AppColors.darkSurface,
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: const BorderSide(color: AppColors.darkBorder),
+        TextField(
+          controller: controller,
+          focusNode: focusNode,
+          keyboardType: TextInputType.numberWithOptions(decimal: allowDecimal),
+          inputFormatters: allowDecimal
+              ? [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))]
+              : [FilteringTextInputFormatter.digitsOnly],
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 20,
+            fontWeight: FontWeight.w700,
+          ),
+          textAlign: TextAlign.center,
+          cursorColor: AppColors.accentOrange,
+          decoration: InputDecoration(
+            hintText: hint,
+            hintStyle: TextStyle(
+              color: Colors.white.withValues(alpha: 0.25),
+              fontSize: 20,
+              fontWeight: FontWeight.w700,
+            ),
+            filled: true,
+            fillColor: AppColors.darkSurface,
+            isDense: true,
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide: const BorderSide(color: AppColors.darkBorder),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(12),
+              borderSide:
+                  const BorderSide(color: AppColors.accentOrange, width: 1.5),
+            ),
+          ),
         ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide:
-              const BorderSide(color: AppColors.accentOrange, width: 1.5),
-        ),
-      ),
+      ],
     );
   }
 }
@@ -863,17 +889,17 @@ class _PROverlayState extends State<_PROverlay>
     super.initState();
     _enter = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1000),
+      duration: const Duration(milliseconds: 1500),
     )..forward();
     _confetti = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1500),
+      duration: const Duration(milliseconds: 2400),
     )..forward();
 
-    Future.delayed(const Duration(milliseconds: 1800), () {
+    Future.delayed(const Duration(milliseconds: 2800), () {
       if (!mounted) return;
       setState(() => _exiting = true);
-      Future.delayed(const Duration(milliseconds: 300), () {
+      Future.delayed(const Duration(milliseconds: 350), () {
         if (mounted) Navigator.of(context).pop();
       });
     });
@@ -893,11 +919,45 @@ class _PROverlayState extends State<_PROverlay>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedOpacity(
+    // Material + DefaultTextStyle evitan las rayas amarillas de Flutter que
+    // aparecen cuando un Text se renderiza sin ancestro Material (el route
+    // se empuja con rootNavigator desde un BottomSheet).
+    return Material(
+      type: MaterialType.transparency,
+      child: DefaultTextStyle(
+        style: const TextStyle(
+          color: Colors.white,
+          decoration: TextDecoration.none,
+        ),
+        child: AnimatedOpacity(
       duration: const Duration(milliseconds: 300),
       opacity: _exiting ? 0.0 : 1.0,
       child: Stack(
         children: [
+          // Glow radial de fondo según tier: muy difuminado, tipo sombra,
+          // para no competir con el texto.
+          Positioned.fill(
+            child: AnimatedBuilder(
+              animation: _enter,
+              builder: (_, __) {
+                final t = Curves.easeOut.transform(_enter.value);
+                return DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: RadialGradient(
+                      colors: [
+                        widget.tierColor.withValues(alpha: 0.14 * t),
+                        widget.tierColor.withValues(alpha: 0.04 * t),
+                        Colors.transparent,
+                      ],
+                      stops: const [0.0, 0.5, 1.0],
+                      radius: 1.3,
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          // Confeti clásico.
           Positioned.fill(
             child: AnimatedBuilder(
               animation: _confetti,
@@ -914,99 +974,117 @@ class _PROverlayState extends State<_PROverlay>
               animation: _enter,
               builder: (_, __) {
                 final t = _enter.value;
-                // Stagger:
-                // - "NUEVO PR" fade in 0..0.2
-                // - weight x reps slide + fade 0.1..0.5
-                // - e1RM fade 0.25..0.6
-                // - +RP scale elasticOut 0.4..1.0
                 double clip(double from, double to) {
-                  final v = ((t - from) / (to - from)).clamp(0.0, 1.0);
-                  return v;
+                  return ((t - from) / (to - from)).clamp(0.0, 1.0);
                 }
 
-                final headerOp = clip(0.0, 0.2);
-                final weightOp = clip(0.1, 0.5);
-                final weightDy = (1 - weightOp) * 30;
-                final e1rmOp = clip(0.25, 0.6);
-                final rpRaw = clip(0.4, 1.0);
-                final rpScale = Curves.elasticOut.transform(rpRaw);
+                final headerOp = clip(0.0, 0.25);
+                final weightOp = clip(0.15, 0.55);
+                final weightDy = (1 - weightOp) * 24;
+                final e1rmOp = clip(0.35, 0.7);
+                final rpRaw = clip(0.5, 1.0);
+                final rpScale = Curves.easeOutBack.transform(rpRaw);
 
-                return Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Opacity(
-                      opacity: headerOp,
-                      child: const Text(
-                        'NUEVO PR',
-                        style: TextStyle(
-                          color: Color(0xFFFF6B35),
-                          fontSize: 14,
-                          fontWeight: FontWeight.w900,
-                          letterSpacing: 4,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Transform.translate(
-                      offset: Offset(0, weightDy),
-                      child: Opacity(
-                        opacity: weightOp,
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 32),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Opacity(
+                        opacity: headerOp,
                         child: Text(
-                          '${_fmt(widget.weight)}${widget.unitLabel} × ${widget.reps}',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 48,
-                            fontWeight: FontWeight.w900,
+                          'NUEVO PR',
+                          style: TextStyle(
+                            color: widget.tierColor,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 2,
                           ),
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 12),
-                    Opacity(
-                      opacity: e1rmOp,
-                      child: Text(
-                        'e1RM: ${_fmt(widget.e1rm)}${widget.unitLabel}',
-                        style: TextStyle(
-                          color: widget.tierColor,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
+                      const SizedBox(height: 18),
+                      Transform.translate(
+                        offset: Offset(0, weightDy),
+                        child: Opacity(
+                          opacity: weightOp,
+                          child: Text(
+                            '${_fmt(widget.weight)}${widget.unitLabel}',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 64,
+                              fontWeight: FontWeight.w900,
+                              height: 1.0,
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 24),
-                    Transform.scale(
-                      scale: rpScale.clamp(0.0, 1.4),
-                      child: Text(
-                        '+${widget.rpEstimate} RP',
-                        style: const TextStyle(
-                          color: Color(0xFFFF6B35),
-                          fontSize: 22,
-                          fontWeight: FontWeight.w800,
+                      const SizedBox(height: 10),
+                      Opacity(
+                        opacity: weightOp,
+                        child: Text(
+                          '× ${widget.reps} reps',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 22),
+                      Opacity(
+                        opacity: e1rmOp,
+                        child: Text(
+                          'e1RM ${_fmt(widget.e1rm)}${widget.unitLabel}',
+                          style: TextStyle(
+                            color: widget.tierColor,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.5,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 22),
+                      Transform.scale(
+                        scale: rpScale.clamp(0.0, 1.0),
+                        child: Opacity(
+                          opacity: rpRaw,
+                          child: Text(
+                            '+${widget.rpEstimate} RP',
+                            style: TextStyle(
+                              color: widget.tierColor,
+                              fontSize: 26,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 0.5,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 );
               },
             ),
           ),
         ],
       ),
+    ),
+      ),
     );
   }
 }
 
 // ============================================================
-// _ConfettiPainter — 40 particulas con gravedad y rotacion (CustomPainter)
+// _ConfettiPainter — 40 particulas con gravedad y rotacion
 // ============================================================
 
 class _ConfettiParticle {
   final Color color;
-  final double startX; // 0..1
-  final double startY; // 0..1
-  final double vx; // px/s
-  final double vy; // px/s (negativo = sube)
-  final double rotationSpeed; // rad/s
+  final double startX;
+  final double startY;
+  final double vx;
+  final double vy;
+  final double rotationSpeed;
   final double initialRotation;
   final double sizeMultiplier;
 
@@ -1023,7 +1101,7 @@ class _ConfettiParticle {
 }
 
 class _ConfettiPainter extends CustomPainter {
-  final double progress; // 0..1 sobre 1500ms
+  final double progress; // 0..1
   final Color tierColor;
   static final List<_ConfettiParticle> _particles = _buildParticles();
 
@@ -1052,14 +1130,15 @@ class _ConfettiPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final t = progress * 1.5; // segundos
-    const gravity = 600.0; // px/s^2 aprox (con factor 0.4 scaled)
+    final t = progress * 1.5;
+    const gravity = 600.0;
     final fadeOut = (1 - progress).clamp(0.0, 1.0);
 
     for (final p in _particles) {
-      final color = p.color == Colors.white && tierColor != const Color(0xFFFF6B35)
-          ? tierColor
-          : p.color;
+      final color =
+          p.color == Colors.white && tierColor != const Color(0xFFFF6B35)
+              ? tierColor
+              : p.color;
       final x = p.startX * size.width + p.vx * t;
       final y = p.startY * size.height + p.vy * t + 0.5 * gravity * t * t;
       if (y > size.height + 20) continue;
