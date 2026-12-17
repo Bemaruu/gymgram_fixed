@@ -626,10 +626,16 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
   }
 
   // Intentar construir el plan con tolerancias escalonadas.
+  // Si ninguna tolerancia pasa, usamos el mejor intento posible (best-effort)
+  // y lo marcamos low_quality. Preferimos entregar un plan con pequeñas
+  // desviaciones (ej. 2g proteína bajo target en 1-2 días) antes que dejar al
+  // usuario sin dieta: el método nutricional ya aplica pisos seguros a los
+  // targets, así que una banda extra del validador no agrega seguridad.
   let plan: WeeklyPlan | null = null;
   let finalIssues: string[] = [];
   let toleranceUsed = 0;
   let bottleneck: string | undefined;
+  let bestEffort: { plan: WeeklyPlan; issues: string[] } | null = null;
   for (let tolIdx = 0; tolIdx < TOLERANCES.length && !plan; tolIdx++) {
     const tol = TOLERANCES[tolIdx];
     let candidate: WeeklyPlan | null = null;
@@ -649,6 +655,9 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
         candidate = built.plan;
       } else {
         lastIssues = issues;
+        if (!bestEffort || issues.length < bestEffort.issues.length) {
+          bestEffort = { plan: built.plan, issues };
+        }
       }
     }
     if (candidate) {
@@ -657,6 +666,20 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
     } else {
       finalIssues = lastIssues;
     }
+  }
+
+  // Fallback best-effort: nunca dejar al usuario sin plan si el banco pudo
+  // armar algo. El límite de 4 issues evita entregar planes catastróficos.
+  let bestEffortUsed = false;
+  if (!plan && bestEffort && bestEffort.issues.length <= 4) {
+    plan = bestEffort.plan;
+    toleranceUsed = TOLERANCES.length; // marcador = best-effort
+    finalIssues = bestEffort.issues;
+    bestEffortUsed = true;
+    captureException(new Error('nutrition_plan_best_effort'), {
+      fn: 'generate-nutrition-plan', issues: bestEffort.issues.slice(0, 5),
+      pool_size: pool.length, country: countryCode,
+    });
   }
 
   if (!plan) {
@@ -695,6 +718,8 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
     unique_recipes: uniqueRecipeIds.size,
     tolerance_used: toleranceUsed,
     bank_size: pool.length,
+    best_effort: bestEffortUsed,
+    best_effort_issues: bestEffortUsed ? finalIssues.slice(0, 5) : undefined,
   };
 
   const dailyAvg = {
