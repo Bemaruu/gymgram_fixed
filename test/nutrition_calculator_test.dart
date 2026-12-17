@@ -1,7 +1,9 @@
 // Anchor tests del calculador nutricional. Protegen el método firmado por
-// la nutricionista (BMR promedio Mifflin+Harris, factores 1.30-1.68 + bonus,
-// deltas 300-500, macros con pisos duros) y las correcciones post-reunión
-// (flag expiredWithoutRenewal, dietPref propagado, propagación segura).
+// la nutricionista (BMR promedio Mifflin+Harris, factores NEAT 1.20-1.65
+// NIH DRI + bonus por entreno, deltas 300-500, macros con pisos duros) y
+// las correcciones post-reunión (flag expiredWithoutRenewal, dietPref
+// propagado, propagación segura). Factor NEAT recalibrado 2026-12-17 para
+// evitar doble conteo con el bonus (ver memory).
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gymgram_beta/services/nutrition_calculator.dart';
@@ -23,11 +25,11 @@ void main() {
       );
       // avg(Mifflin=1667.5, Harris=1728.44) = 1697.97 → round 1698
       expect(n.bmr, inInclusiveRange(1697, 1699));
-      // Factor: moderate 1.48 + 4d 0.14 = 1.62
-      expect(n.activityFactorUsed, closeTo(1.62, 0.01));
-      // Maintenance 1697.97 * 1.62 = 2750.7 → round 2751
-      expect(n.maintenanceCalories, inInclusiveRange(2750, 2752));
-      expect(n.recommendedCalories, inInclusiveRange(2750, 2752));
+      // Factor: moderate 1.40 + 4d 0.14 = 1.54 (recalibrado NIH DRI 2026-12-17)
+      expect(n.activityFactorUsed, closeTo(1.54, 0.01));
+      // Maintenance 1697.97 * 1.54 = 2614.87 → round 2615
+      expect(n.maintenanceCalories, inInclusiveRange(2614, 2616));
+      expect(n.recommendedCalories, inInclusiveRange(2614, 2616));
       expect(n.calorieAdjustment, 0);
       expect(n.expiredWithoutRenewal, isTrue);
       expect(n.goalForCalc, 'MAINTAIN');
