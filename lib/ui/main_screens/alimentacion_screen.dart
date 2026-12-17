@@ -2532,6 +2532,24 @@ class _NutritionSummaryCard extends StatelessWidget {
               ),
             ],
           ),
+          if (maintenance > 0 && recommended > 0 && recommended != maintenance) ...[
+            const SizedBox(height: 8),
+            Builder(builder: (_) {
+              final delta = recommended - maintenance;
+              final pct = (delta.abs() / maintenance * 100).round();
+              final isDeficit = delta < 0;
+              final sign = isDeficit ? '-' : '+';
+              return Text(
+                '${isDeficit ? "Déficit" : "Superávit"} de $sign${delta.abs()} kcal ($pct% del mantenimiento). '
+                'Incluye tu entrenamiento, por eso el objetivo puede verse más alto que una recomendación genérica.',
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: Colors.black54,
+                  height: 1.35,
+                ),
+              );
+            }),
+          ],
           const SizedBox(height: 10),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceAround,

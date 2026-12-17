@@ -264,16 +264,18 @@ class NutritionCalculator {
     required int trainingDaysPerWeek,
     required String dailyActivityLevel,
   }) {
-    // Base según actividad laboral o diaria. Escala recalibrada con
-    // nutricionista (2026-06-08): piso en sedentario 1.30 para reflejar mejor
-    // a la población fitness (que ya entrena), subiendo toda la escala.
+    // Base NEAT según actividad fuera del entreno (NIH DRI). Antes se usaba
+    // una base alta (1.30-1.68) "para población fitness", pero sumada al bonus
+    // por días de entreno producía doble conteo → objetivos ~2500 kcal en
+    // déficit para usuarios de tamaño medio. Volvemos a la escala DRI clásica
+    // y dejamos que el bonus represente la actividad del entreno.
     final double base = switch (dailyActivityLevel) {
-      DailyActivityLevel.sedentary  => 1.30,
-      DailyActivityLevel.light      => 1.40,
-      DailyActivityLevel.moderate   => 1.48,
-      DailyActivityLevel.active     => 1.58,
-      DailyActivityLevel.veryActive => 1.68,
-      _                             => 1.48,
+      DailyActivityLevel.sedentary  => 1.20,
+      DailyActivityLevel.light      => 1.30,
+      DailyActivityLevel.moderate   => 1.40,
+      DailyActivityLevel.active     => 1.55,
+      DailyActivityLevel.veryActive => 1.65,
+      _                             => 1.40,
     };
 
     // Bonus por frecuencia de entrenamiento
@@ -287,7 +289,7 @@ class NutritionCalculator {
       _      => 0.20, // 6-7 días
     };
 
-    return (base + bonus).clamp(1.30, 1.90);
+    return (base + bonus).clamp(1.20, 1.85);
   }
 
   // ── Interpretación del objetivo ─────────────────────────────────────────────
@@ -572,8 +574,8 @@ class _Pace {
 // ── Notas de cálculo (validado con nutricionista 2026-06-08) ─────────────────
 //
 // BMR: promedio de Mifflin-St Jeor (1990) y Harris-Benedict revisada (1984).
-// Factor de actividad: base 1.30 (sedentario) → 1.68 (muy activo) + bonus por
-//   días de entreno, clamp [1.30, 1.90].
+// Factor de actividad: base NEAT 1.20 (sedentario) → 1.65 (muy activo) según
+//   NIH DRI, + bonus por días de entreno (0.00-0.20), clamp [1.20, 1.85].
 // Ajuste calórico: proporcional al mantenimiento, acotado a la banda 300-500
 //   (déficit ≈20% mant; superávit ≈12%; recomposición ≈10% con proteína alta).
 // Macros: P 20-30% / C 45-55% / G 25-35%, ancladas a g/kg, con pisos duros
