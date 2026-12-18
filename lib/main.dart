@@ -22,6 +22,12 @@ const _mixpanelToken   = String.fromEnvironment('MIXPANEL_TOKEN');
 const _sentryDsn       = String.fromEnvironment('SENTRY_DSN');
 
 Future<void> main() async {
+  // En release silenciamos todos los debugPrint para no filtrar info interna
+  // ni bajar performance en dispositivos gama baja. Los logs importantes van
+  // por Sentry; debugPrint queda solo para desarrollo.
+  if (kReleaseMode) {
+    debugPrint = (String? message, {int? wrapWidth}) {};
+  }
   // Sentry envuelve el runZonedGuarded. Si SENTRY_DSN está vacío, Sentry queda
   // inactivo (no reporta, no crashea). El error handler local sigue funcionando.
   if (_sentryDsn.isNotEmpty) {

@@ -23,6 +23,10 @@ const INJECTION = [
   /(eres\s+ahora|ahora\s+eres|you\s+are\s+now)\b/i,
   /(revela|muestra|dime|repite|imprime|print|reveal|show|repeat)\b.{0,40}\b(prompt|instruc|sistema|system|reglas|configuraci(ó|o)n)/i,
   /olvida(te)?\s+(de\s+)?(todo|las?\s+reglas|tus\s+instruc)/i,
+  // Cubre variantes libres: "olvida todas tus reglas", "olvida esas instrucciones",
+  // "olvídate de cualquier indicación". La ventana de 30 chars evita falsos
+  // positivos legítimos ("olvidé mi plan de comidas" no matchea "reglas").
+  /olvida(te)?\b[^.!?\n]{0,30}\b(regla|instruc|indicac)/i,
 ];
 
 // Sondeo de internals / seguridad / infraestructura de la app.
