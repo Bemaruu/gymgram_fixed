@@ -1,3 +1,11 @@
+// DEPRECATED (2026-12-17): este harness modelaba el flujo OpenAI pre-v6
+// (nutrición vía model.json). Tras la migración a bank-mode v7, la mayoría
+// de tests acá no corren (los fixtures no modelan tabla recipes).
+// La suite de regresión vigente para generate-nutrition-plan es:
+//   test/nutrition_bank_test.cjs
+// Este archivo queda como referencia histórica hasta reescribir los tests
+// de los demás edges (ai-trainer-chat, generate-routine, monthly-report).
+//
 // Run offline with Node 24: node --disable-warning=ExperimentalWarning --test test/ai_edge_contracts.cjs
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -111,6 +119,11 @@ function simulate(slug, tables = {}, provider = {}, failedWrite, failedRead) {
     chatJson: async (options) => { calls++; return structuredClone(await provider.json?.(options)); },
     TextEncoder, crypto: globalThis.crypto,
     console: { error() {}, warn() {}, log() {} },
+    // Shims para dependencias de _shared que no cargamos completas aquí.
+    captureException: () => {},
+    BurstLimitError: class extends Error { constructor(m) { super(m); this.code = 'burst_limit'; } },
+    sanitizeSwap: (x) => x,
+    sanitizeExclude: (x) => x,
   });
   vm.runInContext(script('_shared/plan-context.ts'), context);
   vm.runInContext(script(slug + '/index.ts'), context);
