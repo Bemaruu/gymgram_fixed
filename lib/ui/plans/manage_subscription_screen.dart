@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
+import 'package:purchases_flutter/purchases_flutter.dart' show Package;
 import '../../core/app_colors.dart';
 import '../../services/purchase_service.dart';
 import '../../services/subscription_service.dart';
+import 'plans_screen.dart';
 
 /// Pantalla para que un usuario Plus o Premium gestione su suscripcion:
 /// subir de plan, bajar de plan, o cancelar. Las reglas:
@@ -33,11 +35,15 @@ class _ManageSubscriptionScreenState extends State<ManageSubscriptionScreen> {
   SubscriptionStatus? _status;
   bool _loading = true;
   bool _busy = false;
+  // Precios del store (localizado por Apple/Google según storefront del user).
+  // Keys: 'plus_monthly', 'plus_annual', 'premium_monthly', 'premium_annual'.
+  Map<String, Package>? _storePackages;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _loadStorePrices();
   }
 
   Future<void> _load() async {
@@ -49,6 +55,21 @@ class _ManageSubscriptionScreenState extends State<ManageSubscriptionScreen> {
       _status = s;
       _loading = false;
     });
+  }
+
+  Future<void> _loadStorePrices() async {
+    final pkgs = await PurchaseService.instance.loadPackagesByTierPeriod();
+    if (!mounted || pkgs == null) return;
+    setState(() => _storePackages = pkgs);
+  }
+
+  /// Si el store devolvió el precio localizado, lo usamos ("$2.500", "$2.99",
+  /// "€2.99", etc. según el storefront). Si no, caemos al hardcoded CLP.
+  String _displayPriceFor(SubscriptionTier t) {
+    final pkg = _storePackages?[t == SubscriptionTier.premium
+        ? 'premium_monthly' : 'plus_monthly'];
+    if (pkg != null) return pkg.storeProduct.priceString;
+    return _fmtClp(_monthlyPriceFor(t, _status?.variant ?? SubscriptionVariant.normal));
   }
 
   String _fmtClp(int v) {
@@ -70,25 +91,27 @@ class _ManageSubscriptionScreenState extends State<ManageSubscriptionScreen> {
     return '${d.day} ${months[d.month - 1]} ${d.year}';
   }
 
+  /// Precios fallback en CLP (solo si no hay precio del store disponible).
+  /// Alineados con plans_screen.dart: launch 1000/2500, normal 2500/5000.
   int _monthlyPriceFor(SubscriptionTier t, SubscriptionVariant v) {
     if (t == SubscriptionTier.plus) {
       switch (v) {
         case SubscriptionVariant.founder:
-          return 1990;
+          return 500;
         case SubscriptionVariant.launch:
-          return 2490;
+          return 1000;
         case SubscriptionVariant.normal:
-          return 4990;
+          return 2500;
       }
     }
     if (t == SubscriptionTier.premium) {
       switch (v) {
         case SubscriptionVariant.founder:
-          return 3990;
+          return 1500;
         case SubscriptionVariant.launch:
-          return 4990;
+          return 2500;
         case SubscriptionVariant.normal:
-          return 8990;
+          return 5000;
       }
     }
     return 0;
@@ -428,8 +451,7 @@ class _ManageSubscriptionScreenState extends State<ManageSubscriptionScreen> {
             tier: status.tier,
             variant: status.variant,
             periodEnd: status.periodEnd,
-            monthlyPrice: _monthlyPriceFor(status.tier, status.variant),
-            fmtClp: _fmtClp,
+            displayPrice: _displayPriceFor(status.tier),
             fmtDate: _fmtDate,
           ),
           if (status.hasPendingChange) ...[
@@ -445,6 +467,17 @@ class _ManageSubscriptionScreenState extends State<ManageSubscriptionScreen> {
           const SizedBox(height: 20),
           const _SectionTitle('Cambiar de plan'),
           const SizedBox(height: 8),
+          _ActionRow(
+            icon: PhosphorIconsBold.listBullets,
+            iconColor: AppColors.primary,
+            title: 'Ver todos los planes',
+            subtitle: 'Compara Free, Plus y Premium lado a lado.',
+            onTap: _busy ? null : () async {
+              await PlansScreen.open(context);
+              if (mounted) _load();
+            },
+          ),
+          const SizedBox(height: 10),
           ..._buildActions(status),
           const SizedBox(height: 24),
           const Text(
@@ -568,16 +601,14 @@ class _CurrentPlanCard extends StatelessWidget {
   final SubscriptionTier tier;
   final SubscriptionVariant variant;
   final DateTime? periodEnd;
-  final int monthlyPrice;
-  final String Function(int) fmtClp;
+  final String displayPrice;
   final String Function(DateTime?) fmtDate;
 
   const _CurrentPlanCard({
     required this.tier,
     required this.variant,
     required this.periodEnd,
-    required this.monthlyPrice,
-    required this.fmtClp,
+    required this.displayPrice,
     required this.fmtDate,
   });
 
@@ -656,7 +687,7 @@ class _CurrentPlanCard extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            '${fmtClp(monthlyPrice)}/mes',
+            '$displayPrice/mes',
             style: const TextStyle(color: Colors.white70, fontSize: 14),
           ),
           const SizedBox(height: 10),
