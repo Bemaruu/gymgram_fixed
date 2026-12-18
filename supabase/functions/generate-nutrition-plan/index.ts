@@ -76,6 +76,9 @@ type DayPlan = {
     kcal: number; protein: number; carbs: number; fat: number;
     fiber: number; sodium: number;
   };
+  // Si tras reintentos no logramos cumplir límites duros (piso kcal safeMode
+  // o tope sodio), marcamos el día para que el frontend pida elegir manual.
+  flags?: { manual_required?: boolean; reasons?: string[] };
 };
 
 type WeeklyPlan = {
@@ -278,34 +281,61 @@ function dayTotals(day: DayPlan) {
   return totals;
 }
 
-function validatePlan(plan: WeeklyPlan, targets: Targets, tol: Tolerance): string[] {
-  const issues: string[] = [];
-  const dailyAvgs = { kcal: 0, fiber: 0, carbs: 0, fat: 0, protein: 0, sodium: 0 };
-  for (const day of plan.week) {
-    const t = dayTotals(day);
-    day.daily_totals = t;
-    for (const k of Object.keys(dailyAvgs) as Array<keyof typeof dailyAvgs>) dailyAvgs[k] += t[k];
-    const kcalMin = targets.kcal * (targets.safeMode ? 1 : (1 - tol.dailyKcalPct));
-    const kcalMax = targets.kcal * (1 + tol.dailyKcalPct);
-    if (t.kcal < kcalMin || t.kcal > kcalMax) {
-      issues.push(`día ${day.day}: ${Math.round(t.kcal)} kcal fuera de ${Math.round(kcalMin)}-${Math.round(kcalMax)}`);
-    }
-    if (t.protein < targets.protein * tol.proteinMinPct) {
-      issues.push(`día ${day.day}: proteína ${Math.round(t.protein)}g < ${Math.round(targets.protein * tol.proteinMinPct)}`);
-    }
-    if (t.sodium > targets.sodium * tol.sodiumMaxPct) {
-      issues.push(`día ${day.day}: sodio ${Math.round(t.sodium)}mg sobre límite`);
-    }
+// Issues HARD (nunca se perdonan, bloquean entrega):
+//  - safeMode: kcal del día bajo el piso seguro (targets.kcal)
+//  - sodio del día sobre el tope de la tolerancia
+// Issues SOFT (tolerables en best-effort, hasta 4 en la semana):
+//  - kcal sobre el techo diario
+//  - proteína por debajo del mínimo tolerado
+//  - kcal promedio semanal fuera de banda
+//  - fibra promedio baja
+//  - kcal del día bajo rango (no safeMode) — ya aplica tolerancia
+type DayValidation = { day: number; hard: string[]; soft: string[] };
+type PlanValidation = {
+  dayIssues: DayValidation[];
+  weeklySoft: string[];
+  totalHard: number;
+  totalSoft: number;
+};
+
+function validateDay(day: DayPlan, targets: Targets, tol: Tolerance): DayValidation {
+  const t = dayTotals(day);
+  day.daily_totals = t;
+  const hard: string[] = [];
+  const soft: string[] = [];
+  const kcalMin = targets.kcal * (targets.safeMode ? 1 : (1 - tol.dailyKcalPct));
+  const kcalMax = targets.kcal * (1 + tol.dailyKcalPct);
+  if (t.kcal < kcalMin) {
+    const msg = `día ${day.day}: ${Math.round(t.kcal)} kcal bajo mínimo ${Math.round(kcalMin)}`;
+    if (targets.safeMode) hard.push(msg); else soft.push(msg);
+  } else if (t.kcal > kcalMax) {
+    soft.push(`día ${day.day}: ${Math.round(t.kcal)} kcal sobre máximo ${Math.round(kcalMax)}`);
   }
-  const avgKcal = dailyAvgs.kcal / 7;
-  const avgFiber = dailyAvgs.fiber / 7;
+  if (t.protein < targets.protein * tol.proteinMinPct) {
+    soft.push(`día ${day.day}: proteína ${Math.round(t.protein)}g < ${Math.round(targets.protein * tol.proteinMinPct)}`);
+  }
+  if (t.sodium > targets.sodium * tol.sodiumMaxPct) {
+    hard.push(`día ${day.day}: sodio ${Math.round(t.sodium)}mg sobre tope ${Math.round(targets.sodium * tol.sodiumMaxPct)}`);
+  }
+  return { day: day.day, hard, soft };
+}
+
+function validatePlan(plan: WeeklyPlan, targets: Targets, tol: Tolerance): PlanValidation {
+  const dayIssues = plan.week.map((d) => validateDay(d, targets, tol));
+  const sumKcal = plan.week.reduce((s, d) => s + (d.daily_totals?.kcal ?? 0), 0);
+  const sumFiber = plan.week.reduce((s, d) => s + (d.daily_totals?.fiber ?? 0), 0);
+  const avgKcal = sumKcal / plan.week.length;
+  const avgFiber = sumFiber / plan.week.length;
+  const weeklySoft: string[] = [];
   if (Math.abs(avgKcal / targets.kcal - 1) > tol.weeklyKcalPct) {
-    issues.push(`promedio kcal ${Math.round(avgKcal)} fuera de ±${Math.round(tol.weeklyKcalPct * 100)}%`);
+    weeklySoft.push(`promedio kcal ${Math.round(avgKcal)} fuera de ±${Math.round(tol.weeklyKcalPct * 100)}%`);
   }
   if (avgFiber < targets.fiber * tol.fiberMinPct) {
-    issues.push(`fibra promedio ${Math.round(avgFiber)}g < ${Math.round(targets.fiber * tol.fiberMinPct)}`);
+    weeklySoft.push(`fibra promedio ${Math.round(avgFiber)}g < ${Math.round(targets.fiber * tol.fiberMinPct)}`);
   }
-  return issues;
+  const totalHard = dayIssues.reduce((s, d) => s + d.hard.length, 0);
+  const totalSoft = dayIssues.reduce((s, d) => s + d.soft.length, 0) + weeklySoft.length;
+  return { dayIssues, weeklySoft, totalHard, totalSoft };
 }
 
 // PRNG determinístico por (user, week) para variedad reproducible.
@@ -402,6 +432,57 @@ function buildWeekFromBank(args: BuildArgs): { plan: WeeklyPlan | null; bottlene
     week.push({ day, meals: mealsOut });
   }
   return { plan: { week } };
+}
+
+// Reconstruye SOLO un día específico preservando el resto de la semana.
+// Se usa cuando un día tiene issues hard (piso kcal safeMode o sodio sobre
+// tope): preferimos mantener los 6 días buenos y reintentar el malo con
+// otras recetas antes de tirar la semana completa.
+function rebuildDay(
+  currentWeek: WeeklyPlan,
+  dayNumber: number,
+  pool: BankRecipe[],
+  meals: string[],
+  targets: Targets,
+  seed: number,
+  pastRecipeIds: Set<string>,
+): DayPlan | null {
+  const ratios = normalizeRatios(meals);
+  const rnd = mulberry32(seed);
+  const usage = new Map<string, number>();
+  for (const id of pastRecipeIds) usage.set(id, 1);
+  // Cuenta uso en los OTROS días para no repetir recetas ya usadas esta semana
+  for (const d of currentWeek.week) {
+    if (d.day === dayNumber) continue;
+    for (const m of d.meals) {
+      const id = m.recipe?.id;
+      if (id) usage.set(id, (usage.get(id) ?? 0) + 1);
+    }
+  }
+  // Contexto del día anterior para no repetir misma receta en el mismo meal
+  const prev = currentWeek.week.find((d) => d.day === dayNumber - 1);
+  const lastDayByMeal = new Map<string, string | undefined>();
+  const recentDinnerIds = new Set<string>();
+  if (prev) {
+    for (const m of prev.meals) {
+      if (m.recipe?.id) lastDayByMeal.set(m.meal_type, m.recipe.id);
+      if (m.meal_type === 'dinner' && m.recipe?.id) recentDinnerIds.add(m.recipe.id);
+    }
+  }
+  const mealsOut: MealOutput[] = [];
+  for (let i = 0; i < meals.length; i++) {
+    const mealType = meals[i];
+    const slotKcal = targets.kcal * ratios[i];
+    const slotSodiumBudget = targets.sodium * ratios[i];
+    const choice = pickRecipeForSlot(
+      pool, slotKcal, slotSodiumBudget, usage, lastDayByMeal, mealType, rnd, recentDinnerIds,
+    );
+    if (!choice) return null;
+    usage.set(choice.recipe.id, (usage.get(choice.recipe.id) ?? 0) + 1);
+    lastDayByMeal.set(mealType, choice.recipe.id);
+    mealsOut.push(buildMealFromRecipe(choice.recipe, choice.factor, mealType));
+  }
+  return { day: dayNumber, meals: mealsOut };
 }
 
 serve(async (req) => {
@@ -533,7 +614,7 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
   const isVegan = prefList.some((p) => ['vegan', 'vegana'].includes(p));
   const isVegetarian = isVegan || prefList.some((p) => ['vegetarian', 'vegetariana'].includes(p));
 
-  const contextKey = await planContextKey('nutrition-v6-bank-global', [
+  const contextKey = await planContextKey('nutrition-v7-hard-soft', [
     profile.fitness_goal, profile.weight, profile.age, profile.gender,
     profile.requires_medical_clearance === true, countryCode,
     mealsPerDay, targets, goalExpired, isVegan, isVegetarian,
@@ -625,71 +706,109 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
     console.warn('past_recipes read failed', (e as Error).message);
   }
 
-  // Intentar construir el plan con tolerancias escalonadas.
-  // Si ninguna tolerancia pasa, usamos el mejor intento posible (best-effort)
-  // y lo marcamos low_quality. Preferimos entregar un plan con pequeñas
-  // desviaciones (ej. 2g proteína bajo target en 1-2 días) antes que dejar al
-  // usuario sin dieta: el método nutricional ya aplica pisos seguros a los
-  // targets, así que una banda extra del validador no agrega seguridad.
+  // Construcción del plan:
+  //  1) Intenta semana completa con 3 tolerancias (estricta → relajada).
+  //     Aceptamos de inmediato si pasa SIN issues (ni hard ni soft).
+  //  2) Si ninguna produjo plan limpio, tomamos el mejor candidato
+  //     (menos hard, luego menos soft) y reconstruimos SOLO los días con
+  //     issues hard, hasta 10 intentos por día.
+  //  3) Si tras reintentos un día sigue hard, lo marcamos manual_required:
+  //     el frontend muestra aviso y pide elegir manual. Los otros 6 días
+  //     se entregan normales.
+  //  4) El best-effort se acepta solo si no quedan days hard sin marcar
+  //     como manual, y el total de soft es ≤ 4.
+  const LOOSEST_TOL = TOLERANCES[TOLERANCES.length - 1];
   let plan: WeeklyPlan | null = null;
-  let finalIssues: string[] = [];
   let toleranceUsed = 0;
   let bottleneck: string | undefined;
-  let bestEffort: { plan: WeeklyPlan; issues: string[] } | null = null;
+  let bestCandidate: { plan: WeeklyPlan; report: PlanValidation } | null = null;
+  const scoreReport = (r: PlanValidation) => r.totalHard * 1000 + r.totalSoft;
+
   for (let tolIdx = 0; tolIdx < TOLERANCES.length && !plan; tolIdx++) {
     const tol = TOLERANCES[tolIdx];
-    let candidate: WeeklyPlan | null = null;
-    let lastIssues: string[] = [];
-    for (let attempt = 0; attempt < 6 && !candidate; attempt++) {
+    for (let attempt = 0; attempt < 6 && !plan; attempt++) {
       const seed = (weekIndex * 1000 + attempt * 37) | 0;
       const built = buildWeekFromBank({
         pool, meals, targets, seed,
         pastRecipeIds: attempt === 0 ? pastRecipeIds : new Set(),
       });
-      if (!built.plan) {
-        bottleneck = built.bottleneck;
+      if (!built.plan) { bottleneck = built.bottleneck; break; }
+      const report = validatePlan(built.plan, targets, tol);
+      if (report.totalHard === 0 && report.totalSoft === 0) {
+        plan = built.plan;
+        toleranceUsed = tolIdx;
         break;
       }
-      const issues = validatePlan(built.plan, targets, tol);
-      if (issues.length === 0) {
-        candidate = built.plan;
-      } else {
-        lastIssues = issues;
-        if (!bestEffort || issues.length < bestEffort.issues.length) {
-          bestEffort = { plan: built.plan, issues };
-        }
+      if (!bestCandidate || scoreReport(report) < scoreReport(bestCandidate.report)) {
+        bestCandidate = { plan: built.plan, report };
       }
-    }
-    if (candidate) {
-      plan = candidate;
-      toleranceUsed = tolIdx;
-    } else {
-      finalIssues = lastIssues;
     }
   }
 
-  // Fallback best-effort: nunca dejar al usuario sin plan si el banco pudo
-  // armar algo. El límite de 4 issues evita entregar planes catastróficos.
+  // Best-effort con rebuild por día cuando ninguna tolerancia dio limpio.
   let bestEffortUsed = false;
-  if (!plan && bestEffort && bestEffort.issues.length <= 4) {
-    plan = bestEffort.plan;
-    toleranceUsed = TOLERANCES.length; // marcador = best-effort
-    finalIssues = bestEffort.issues;
-    bestEffortUsed = true;
-    captureException(new Error('nutrition_plan_best_effort'), {
-      fn: 'generate-nutrition-plan', issues: bestEffort.issues.slice(0, 5),
-      pool_size: pool.length, country: countryCode,
-    });
+  const manualDays: number[] = [];
+  let finalReport: PlanValidation | null = null;
+  if (!plan && bestCandidate) {
+    const candidate = bestCandidate.plan;
+    const hardReport = validatePlan(candidate, targets, LOOSEST_TOL);
+    for (const dv of hardReport.dayIssues) {
+      if (dv.hard.length === 0) continue;
+      let fixed = false;
+      for (let attempt = 0; attempt < 10 && !fixed; attempt++) {
+        const seed = (weekIndex * 1_000_000 + dv.day * 1000 + attempt * 37) | 0;
+        const newDay = rebuildDay(candidate, dv.day, pool, meals, targets, seed, pastRecipeIds);
+        if (!newDay) break;
+        const check = validateDay(newDay, targets, LOOSEST_TOL);
+        if (check.hard.length === 0) {
+          const idx = candidate.week.findIndex((d) => d.day === dv.day);
+          if (idx >= 0) candidate.week[idx] = newDay;
+          fixed = true;
+        }
+      }
+      if (!fixed) manualDays.push(dv.day);
+    }
+    // Validación final tras reintentos
+    const afterFix = validatePlan(candidate, targets, LOOSEST_TOL);
+    for (const dayNum of manualDays) {
+      const idx = candidate.week.findIndex((d) => d.day === dayNum);
+      const dvAfter = afterFix.dayIssues.find((d) => d.day === dayNum);
+      if (idx >= 0 && dvAfter && dvAfter.hard.length > 0) {
+        candidate.week[idx].flags = {
+          manual_required: true,
+          reasons: dvAfter.hard,
+        };
+      }
+    }
+    const nonManualHard = afterFix.dayIssues
+      .filter((d) => !manualDays.includes(d.day))
+      .reduce((s, d) => s + d.hard.length, 0);
+    if (nonManualHard === 0 && afterFix.totalSoft <= 4) {
+      plan = candidate;
+      toleranceUsed = TOLERANCES.length; // marcador = best-effort
+      bestEffortUsed = true;
+      finalReport = afterFix;
+      captureException(new Error('nutrition_plan_best_effort'), {
+        fn: 'generate-nutrition-plan',
+        soft: afterFix.totalSoft,
+        manual_days: manualDays,
+        pool_size: pool.length, country: countryCode,
+      });
+    }
   }
 
   if (!plan) {
     captureException(new Error('nutrition_plan_bank_failed'), {
-      fn: 'generate-nutrition-plan', bottleneck, issues: finalIssues.slice(0, 5),
+      fn: 'generate-nutrition-plan', bottleneck,
+      hard: bestCandidate?.report.totalHard,
+      soft: bestCandidate?.report.totalSoft,
       pool_size: pool.length, country: countryCode,
     });
     return jsonResponse({
       ok: false, code: 'nutrition_plan_invalid',
-      detail: bottleneck ? `Sin receta compatible para ${bottleneck}.` : finalIssues.join('; '),
+      detail: bottleneck
+        ? `Sin receta compatible para ${bottleneck}.`
+        : 'No se pudo construir un plan dentro de los límites seguros.',
     }, 422);
   }
 
@@ -719,7 +838,13 @@ async function handleRequest(req: Request, onLease: (release: () => Promise<void
     tolerance_used: toleranceUsed,
     bank_size: pool.length,
     best_effort: bestEffortUsed,
-    best_effort_issues: bestEffortUsed ? finalIssues.slice(0, 5) : undefined,
+    best_effort_soft_issues: bestEffortUsed
+      ? [
+          ...(finalReport?.dayIssues.flatMap((d) => d.soft) ?? []),
+          ...(finalReport?.weeklySoft ?? []),
+        ].slice(0, 5)
+      : undefined,
+    manual_required_days: manualDays.length > 0 ? manualDays : undefined,
   };
 
   const dailyAvg = {

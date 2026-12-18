@@ -1079,6 +1079,14 @@ class _AlimentacionScreenState extends State<AlimentacionScreen> {
             ),
           ),
 
+          if (_weekMenu?.manualRequired(_selectedDayIndex) == true)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: const _ManualDayBanner(),
+              ),
+            ),
+
           SliverToBoxAdapter(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -2093,6 +2101,50 @@ class _MiniChip extends StatelessWidget {
 }
 
 // ─── Plan Section ────────────────────────────────────────────────────────────
+
+class _ManualDayBanner extends StatelessWidget {
+  const _ManualDayBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF4E5),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFF59E0B)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.warning_amber_rounded,
+              color: Color(0xFFB45309), size: 22),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: const [
+                Text(
+                  'Elige manualmente este día',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF7C2D12),
+                  ),
+                ),
+                SizedBox(height: 4),
+                Text(
+                  'No encontramos una combinación que cumpla los límites seguros '
+                  'para hoy. Regístrate las comidas manualmente abajo.',
+                  style: TextStyle(color: Color(0xFF7C2D12), height: 1.35),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 class _NutritionPlanUnavailable extends StatelessWidget {
   const _NutritionPlanUnavailable({

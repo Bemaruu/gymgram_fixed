@@ -13,17 +13,26 @@ typedef NutritionLimits =
 
 class NutritionWeekMenu {
   NutritionWeekMenu(List<Map<String, dynamic>> week)
-    : this._([for (final day in week) _readDay(day)]);
+    : this._(
+        [for (final day in week) _readDay(day)],
+        [for (final day in week) _readFlags(day)],
+      );
 
-  NutritionWeekMenu._(this._base)
+  NutritionWeekMenu._(this._base, this._flags)
     : _days = [for (final day in _base) List.of(day)];
 
   final List<List<Map<String, dynamic>>> _base;
   final List<List<Map<String, dynamic>>> _days;
+  final List<Map<String, dynamic>?> _flags;
   final Map<(int, int), NutritionSwap> _applied = {};
 
   List<Map<String, dynamic>> itemsForDay(int day) =>
       List.unmodifiable(_days[day]);
+
+  bool manualRequired(int day) {
+    if (day < 0 || day >= _flags.length) return false;
+    return _flags[day]?['manual_required'] == true;
+  }
 
   NutritionSwap? nextSwap(int day, int item, NutritionLimits limits) {
     final previous = _applied[(day, item)];
@@ -160,6 +169,11 @@ class NutritionWeekMenu {
         (weeklyAverage('carbs') / limits.carbs - 1).abs() <= 0.20 &&
         (weeklyAverage('fats') / limits.fat - 1).abs() <= 0.20 &&
         weeklyAverage('fiber') >= limits.fiber * 0.80;
+  }
+
+  static Map<String, dynamic>? _readFlags(Map<String, dynamic> day) {
+    final flags = day['flags'];
+    return flags is Map<String, dynamic> ? flags : null;
   }
 
   static List<Map<String, dynamic>> _readDay(Map<String, dynamic> day) {
