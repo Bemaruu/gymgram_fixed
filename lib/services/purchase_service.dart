@@ -124,6 +124,33 @@ class PurchaseService {
     }
   }
 
+  /// Devuelve los paquetes disponibles del offering `current` en RevenueCat.
+  /// Cada `Package.storeProduct.priceString` viene localizado por Apple/Google
+  /// en la moneda del storefront del usuario (CLP, USD, EUR, MXN, etc.) con el
+  /// formato correcto para ese idioma/región. No convertimos nosotros.
+  ///
+  /// Devuelve `null` si RevenueCat no está configurado o no hay offering actual.
+  Future<Map<String, Package>?> loadPackagesByTierPeriod() async {
+    if (!_configured) return null;
+    try {
+      final offerings = await Purchases.getOfferings();
+      final current = offerings.current;
+      if (current == null || current.availablePackages.isEmpty) return null;
+      final byKey = <String, Package>{};
+      for (final p in current.availablePackages) {
+        final id = p.identifier.toLowerCase();
+        if (id == 'plus_monthly' || id == 'plus_annual' ||
+            id == 'premium_monthly' || id == 'premium_annual') {
+          byKey[id] = p;
+        }
+      }
+      return byKey.isEmpty ? null : byKey;
+    } catch (e) {
+      if (kDebugMode) debugPrint('PurchaseService.loadPackagesByTierPeriod error: $e');
+      return null;
+    }
+  }
+
   /// Restaura compras previas (requisito de App Store: boton "Restaurar").
   Future<PurchaseOutcome> restore() async {
     if (!_configured) {

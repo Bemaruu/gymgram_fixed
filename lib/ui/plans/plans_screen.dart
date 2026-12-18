@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
+import 'package:purchases_flutter/purchases_flutter.dart' show Package;
 import '../../core/app_colors.dart';
 import '../../services/purchase_service.dart';
 import '../../services/subscription_service.dart';
@@ -28,11 +29,16 @@ class _PlansScreenState extends State<PlansScreen> {
   SubscriptionTier _currentTier = SubscriptionTier.free;
   bool _loadingTier = true;
   bool _busy = false;
+  // Precios localizados (CLP, USD, EUR, etc.) — vienen de Apple/Google via
+  // RevenueCat según el storefront del usuario. Keys: 'plus_monthly',
+  // 'plus_annual', 'premium_monthly', 'premium_annual'.
+  Map<String, Package>? _storePackages;
 
   @override
   void initState() {
     super.initState();
     _loadTier();
+    _loadStorePrices();
   }
 
   Future<void> _loadTier() async {
@@ -42,6 +48,21 @@ class _PlansScreenState extends State<PlansScreen> {
       _currentTier = t;
       _loadingTier = false;
     });
+  }
+
+  Future<void> _loadStorePrices() async {
+    final pkgs = await PurchaseService.instance.loadPackagesByTierPeriod();
+    if (!mounted || pkgs == null) return;
+    setState(() => _storePackages = pkgs);
+  }
+
+  String? _storePriceFor(PlanId id, BillingCycle cycle) {
+    if (_storePackages == null) return null;
+    final tier = id == PlanId.premium ? 'premium' : id == PlanId.plus ? 'plus' : null;
+    if (tier == null) return null;
+    final period = cycle == BillingCycle.yearly ? 'annual' : 'monthly';
+    final pkg = _storePackages!['${tier}_$period'];
+    return pkg?.storeProduct.priceString;
   }
 
   void _snack(String msg) {
@@ -138,6 +159,8 @@ class _PlansScreenState extends State<PlansScreen> {
                     id: PlanId.free,
                     cycle: _cycle,
                     isCurrent: _currentTier == SubscriptionTier.free,
+                    currentTier: _currentTier,
+                    storePrice: _storePriceFor(PlanId.free, _cycle),
                     onTap: () => _onPlanSelected(PlanId.free),
                   ),
                   const SizedBox(height: 12),
@@ -145,6 +168,8 @@ class _PlansScreenState extends State<PlansScreen> {
                     id: PlanId.plus,
                     cycle: _cycle,
                     isCurrent: _currentTier == SubscriptionTier.plus,
+                    currentTier: _currentTier,
+                    storePrice: _storePriceFor(PlanId.plus, _cycle),
                     onTap: () => _onPlanSelected(PlanId.plus),
                   ),
                   const SizedBox(height: 12),
@@ -152,6 +177,8 @@ class _PlansScreenState extends State<PlansScreen> {
                     id: PlanId.premium,
                     cycle: _cycle,
                     isCurrent: _currentTier == SubscriptionTier.premium,
+                    currentTier: _currentTier,
+                    storePrice: _storePriceFor(PlanId.premium, _cycle),
                     onTap: () => _onPlanSelected(PlanId.premium),
                   ),
                   const SizedBox(height: 18),
@@ -251,20 +278,48 @@ class _PlanCard extends StatelessWidget {
   final PlanId id;
   final BillingCycle cycle;
   final bool isCurrent;
+  final SubscriptionTier currentTier;
+  final String? storePrice;
   final VoidCallback onTap;
 
   const _PlanCard({
     required this.id,
     required this.cycle,
     required this.isCurrent,
+    required this.currentTier,
+    required this.storePrice,
     required this.onTap,
   });
+
+  // CTA dinámico: si el user ya está suscrito, el label refleja la acción real
+  // (upgrade / downgrade / cancelar) en vez del genérico "Elegir Plus".
+  String _ctaLabel(_PlanSpec spec) {
+    if (isCurrent) return 'Tu plan actual';
+    if (id == PlanId.free) {
+      if (currentTier != SubscriptionTier.free) return 'Volver a Free';
+      return spec.ctaLabel;
+    }
+    // Rank numérico para saber si es upgrade o downgrade.
+    int rank(SubscriptionTier t) => switch (t) {
+      SubscriptionTier.free => 0,
+      SubscriptionTier.plus => 1,
+      SubscriptionTier.premium => 2,
+    };
+    final targetRank = id == PlanId.premium ? 2 : 1;
+    final currentRank = rank(currentTier);
+    if (currentRank == 0) return spec.ctaLabel;
+    if (targetRank > currentRank) return 'Mejorar a ${spec.name}';
+    return 'Cambiar a ${spec.name}';
+  }
 
   @override
   Widget build(BuildContext context) {
     final spec = _PlanSpec.of(id);
-    final price = spec.priceFor(cycle);
-    final priceNote = spec.priceNoteFor(cycle);
+    // Si el store devolvió precio localizado, lo usamos (CLP, USD, EUR, etc.
+    // formateado por Apple/Google según el storefront). Si no (dev, offline,
+    // RevenueCat no configurado), caemos al precio hardcoded en CLP.
+    final price = storePrice ?? spec.priceFor(cycle);
+    final priceNote = storePrice != null ? null : spec.priceNoteFor(cycle);
     final border = spec.borderColor;
     final badge = spec.badge;
 
@@ -370,7 +425,7 @@ class _PlanCard extends StatelessWidget {
                     ),
                   ),
                   child: Text(
-                    isCurrent ? 'Tu plan actual' : spec.ctaLabel,
+                    _ctaLabel(spec),
                     style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
                   ),
                 ),
@@ -533,7 +588,7 @@ class _PlanSpec {
           name: 'Premium',
           tagline: 'Tu entrenador personal IA, 24/7.',
           monthlyClp: 5000,
-          launchClp: 2000,
+          launchClp: 2500,
           yearlyClp: 48000,
           ctaLabel: 'Elegir Premium',
           ctaColor: Color(0xFFFFE08A),
